@@ -1392,9 +1392,10 @@ internal object Util {
         clampText(ctx, "locale", 35) { localeTag(it) }
         clampText(ctx, "tz", 64)
         clampText(ctx, "ua", 1024)
-        clampObject(ctx, "app", listOf("id" to 255, "version" to 64, "build" to 64))?.let { if (!it.has("id")) ctx.remove("app") }
+        clampObject(ctx, "app", listOf("id" to 255, "version" to 64, "build" to 64, "installer" to 255, "distribution" to 16, "installed_at" to 32, "updated_at" to 32))?.let { if (!it.has("id")) ctx.remove("app") }
         clampObject(ctx, "os", listOf("name" to 32, "version" to 32))
-        clampObject(ctx, "device", listOf("manufacturer" to 64, "model" to 64, "type" to 16))
+        clampObject(ctx, "device", listOf("manufacturer" to 64, "model" to 64, "type" to 16, "brand" to 64))
+        clampObject(ctx, "network", listOf("type" to 16, "carrier" to 64, "sim_country" to 8, "effective" to 16))
         if (ctx.has("screen")) {
             val screen = ctx.optJSONObject("screen")
             if (screen == null) {

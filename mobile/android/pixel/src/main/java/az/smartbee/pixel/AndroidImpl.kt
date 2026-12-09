@@ -1,6 +1,11 @@
 package az.smartbee.pixel
 
 import android.app.ActivityManager
+import android.app.NotificationManager
+import android.content.pm.ApplicationInfo
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.telephony.TelephonyManager
 import android.app.Application
 import android.content.ContentValues
 import android.content.Context
@@ -517,7 +522,104 @@ internal class AndroidEnv(
         val ctx = JSONObject(static)
         ctx.put("locale", Locale.getDefault().toLanguageTag())
         ctx.put("tz", TimeZone.getDefault().id)
+        // Dəyişə bilənlər hər topluda yenidən oxunur: şəbəkə və bildiriş icazəsi.
+        val network = networkContext()
+        if (network.length() > 0) ctx.put("network", network)
+        notificationsEnabled()?.let { ctx.optJSONObject("app")?.put("notifications", it) }
         return ctx
+    }
+
+    /**
+     * Şəbəkə (spec 5.4 `network`): növ, limitli bağlantı, Data Saver, VPN, operator və SIM ölkəsi. İcazə
+     * (ACCESS_NETWORK_STATE) tətbiq tərəfindən çıxarılıbsa və ya sistem xəta verirsə boş obyekt qayıdır və sahə göndərilmir.
+     */
+    private fun networkContext(): JSONObject {
+        val net = JSONObject()
+        try {
+            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            if (cm != null) {
+                var type: String
+                var vpn = false
+                if (Build.VERSION.SDK_INT >= 23) {
+                    val active = cm.activeNetwork
+                    val caps = if (active != null) cm.getNetworkCapabilities(active) else null
+                    vpn = caps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
+                    type = when {
+                        active == null -> "none"
+                        caps == null -> "unknown"
+                        caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "wifi"
+                        caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "cellular"
+                        caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "ethernet"
+                        else -> "other"
+                    }
+                } else {
+                    @Suppress("DEPRECATION")
+                    val info = cm.activeNetworkInfo
+                    @Suppress("DEPRECATION")
+                    type = when {
+                        info == null || !info.isConnected -> "none"
+                        info.type == ConnectivityManager.TYPE_WIFI -> "wifi"
+                        info.type == ConnectivityManager.TYPE_MOBILE -> "cellular"
+                        info.type == ConnectivityManager.TYPE_ETHERNET -> "ethernet"
+                        else -> "other"
+                    }
+                }
+                net.put("type", type)
+                net.put("metered", cm.isActiveNetworkMetered)
+                if (vpn) net.put("vpn", true)
+                if (Build.VERSION.SDK_INT >= 24) {
+                    net.put("save_data", cm.restrictBackgroundStatus == ConnectivityManager.RESTRICT_BACKGROUND_STATUS_ENABLED)
+                }
+            }
+        } catch (e: Exception) {
+            // İcazə yoxdur və ya sistem servisi cavab vermir: şəbəkə məlumatı göndərilmir.
+        }
+        try {
+            val tm = context.getSystemService(Context.TELEPHONY_SERVICE) as? TelephonyManager
+            tm?.networkOperatorName?.takeIf { it.isNotBlank() }?.let { net.put("carrier", it) }
+            tm?.simCountryIso?.takeIf { it.isNotBlank() }?.let { net.put("sim_country", it.lowercase(Locale.ROOT)) }
+        } catch (e: Exception) {
+            // Telefoniya yoxdur (planşet, TV).
+        }
+        return net
+    }
+
+    /** Tətbiqin bildiriş icazəsi (API 24+); oxunmursa null və sahə göndərilmir. */
+    private fun notificationsEnabled(): Boolean? = try {
+        if (Build.VERSION.SDK_INT >= 24) {
+            (context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager)?.areNotificationsEnabled()
+        } else {
+            null
+        }
+    } catch (e: Exception) {
+        null
+    }
+
+    /** Tətbiqi quraşdıran paket (Play: com.android.vending); məlum deyilsə null. */
+    private fun installer(): String? = try {
+        val pm = context.packageManager
+        val name = if (Build.VERSION.SDK_INT >= 30) {
+            pm.getInstallSourceInfo(context.packageName).installingPackageName
+        } else {
+            @Suppress("DEPRECATION")
+            pm.getInstallerPackageName(context.packageName)
+        }
+        name?.takeIf { it.isNotBlank() }
+    } catch (e: Exception) {
+        null
+    }
+
+    /** Emulyator əlamətləri (Google emulyatoru, generic yığmalar); zəmanət deyil, siqnaldır. */
+    private fun isEmulator(): Boolean {
+        val fingerprint = (Build.FINGERPRINT ?: "").lowercase(Locale.ROOT)
+        val model = (Build.MODEL ?: "").lowercase(Locale.ROOT)
+        val product = (Build.PRODUCT ?: "").lowercase(Locale.ROOT)
+        val hardware = (Build.HARDWARE ?: "").lowercase(Locale.ROOT)
+        val brand = (Build.BRAND ?: "").lowercase(Locale.ROOT)
+        val device = (Build.DEVICE ?: "").lowercase(Locale.ROOT)
+        return fingerprint.startsWith("generic") || fingerprint.contains("emulator") || model.contains("emulator") ||
+            model.contains("android sdk built for") || product.contains("sdk") || product.contains("emulator") ||
+            hardware.contains("goldfish") || hardware.contains("ranchu") || (brand.startsWith("generic") && device.startsWith("generic"))
     }
 
     private fun buildStatic(): JSONObject {
@@ -529,11 +631,15 @@ internal class AndroidEnv(
             @Suppress("DEPRECATION")
             val code = if (Build.VERSION.SDK_INT >= 28) info.longVersionCode else info.versionCode.toLong()
             app.put("build", code.toString())
+            app.put("installed_at", Util.iso(info.firstInstallTime))
+            app.put("updated_at", Util.iso(info.lastUpdateTime))
         } catch (e: Exception) {
             // Versiya oxunmasa da paket adı göndərilir.
         }
+        app.put("debuggable", (context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0)
+        installer()?.let { app.put("installer", it) }
         ctx.put("app", app)
-        ctx.put("os", JSONObject().put("name", "Android").put("version", Build.VERSION.RELEASE ?: ""))
+        ctx.put("os", JSONObject().put("name", "Android").put("version", Build.VERSION.RELEASE ?: "").put("api", Build.VERSION.SDK_INT))
         val metrics = context.resources.displayMetrics
         val layout = context.resources.configuration.screenLayout and Configuration.SCREENLAYOUT_SIZE_MASK
         ctx.put(
@@ -541,7 +647,9 @@ internal class AndroidEnv(
             JSONObject()
                 .put("manufacturer", Build.MANUFACTURER ?: "")
                 .put("model", Build.MODEL ?: "")
-                .put("type", if (layout >= Configuration.SCREENLAYOUT_SIZE_LARGE) "tablet" else "phone"),
+                .put("type", if (layout >= Configuration.SCREENLAYOUT_SIZE_LARGE) "tablet" else "phone")
+                .put("brand", Build.BRAND ?: "")
+                .put("emulator", isEmulator()),
         )
         ctx.put("screen", JSONObject().put("w", metrics.widthPixels).put("h", metrics.heightPixels).put("density", metrics.density.toDouble()))
         return ctx

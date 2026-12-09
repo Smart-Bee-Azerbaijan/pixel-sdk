@@ -88,6 +88,10 @@ The SDK can send the Google advertising ID as `ctx.ids.gaid`, but **only when th
   </manifest>
   ```
 - **Turning it off.** `SmartBeeOptions.Builder().collectAdvertisingId(false)`: the GAID is never read.
+
+### Network and app context (SDK 1.1+)
+
+Every batch carries `ctx.network` (`type`: wifi / cellular / ethernet / other / none / unknown, `metered`, `save_data` = Data Saver, `vpn`, `carrier`, `sim_country`) plus `app.installer`, `app.debuggable`, `app.installed_at`, `app.updated_at`, `app.notifications`, `os.api`, `device.brand` and `device.emulator`. No runtime permission is requested: the SDK manifest declares the normal `android.permission.ACCESS_NETWORK_STATE` permission. An app that does not want it can remove it the same way as `AD_ID` above (`tools:node="remove"`); the SDK then sends no `network` object and nothing else changes.
 - **Google Play.** If the GAID is collected, the advertising ID ("Device or other IDs") must be declared in the "Data safety" form in Play Console and the "Advertising ID" declaration must be filled in.
 - If the user has limited ad tracking on the device or has deleted the advertising ID, the GAID is not sent. The value is read on a background thread and is refreshed every time the app comes to the foreground (the user can reset it). The first send of the process waits at most 2.5 seconds for the first read, so that `AppInstall` / `AppOpen` do not go out without the GAID; event collection is not blocked during this time.
 

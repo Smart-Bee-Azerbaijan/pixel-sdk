@@ -37,20 +37,39 @@
         "consent": { "$ref": "#/$defs/consent" },
         "campaign": { "type": "object", "additionalProperties": { "type": "string", "maxLength": 512 } },
         "ids": { "type": "object", "additionalProperties": { "type": "string", "maxLength": 256 } },
+        "network": {
+          "type": "object",
+          "properties": {
+            "type": { "type": "string", "maxLength": 16 },
+            "metered": { "type": "boolean" },
+            "save_data": { "type": "boolean" },
+            "vpn": { "type": "boolean" },
+            "carrier": { "type": "string", "maxLength": 64 },
+            "sim_country": { "type": "string", "maxLength": 8 },
+            "effective": { "type": "string", "maxLength": 16 }
+          }
+        },
         "app": {
           "type": "object",
           "required": ["id"],
           "properties": {
             "id": { "type": "string", "minLength": 1, "maxLength": 255 },
             "version": { "type": "string", "maxLength": 64 },
-            "build": { "type": "string", "maxLength": 64 }
+            "build": { "type": "string", "maxLength": 64 },
+            "installer": { "type": "string", "maxLength": 255 },
+            "distribution": { "type": "string", "maxLength": 16 },
+            "debuggable": { "type": "boolean" },
+            "installed_at": { "type": "string", "maxLength": 32 },
+            "updated_at": { "type": "string", "maxLength": 32 },
+            "notifications": { "type": "boolean" }
           }
         },
         "os": {
           "type": "object",
           "properties": {
             "name": { "type": "string", "maxLength": 32 },
-            "version": { "type": "string", "maxLength": 32 }
+            "version": { "type": "string", "maxLength": 32 },
+            "api": { "type": "integer", "minimum": 0 }
           }
         },
         "device": {
@@ -58,7 +77,9 @@
           "properties": {
             "manufacturer": { "type": "string", "maxLength": 64 },
             "model": { "type": "string", "maxLength": 64 },
-            "type": { "type": "string", "maxLength": 16 }
+            "type": { "type": "string", "maxLength": 16 },
+            "brand": { "type": "string", "maxLength": 64 },
+            "emulator": { "type": "boolean" }
           }
         }
       }

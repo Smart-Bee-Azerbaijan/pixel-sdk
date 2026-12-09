@@ -1510,10 +1510,11 @@ enum Util {
         clampText(&ctx, "locale", 35, locale: true)
         clampText(&ctx, "tz", 64)
         clampText(&ctx, "ua", 1024)
-        clampObject(&ctx, "app", [("id", 255), ("version", 64), ("build", 64)])
+        clampObject(&ctx, "app", [("id", 255), ("version", 64), ("build", 64), ("installer", 255), ("distribution", 16), ("installed_at", 32), ("updated_at", 32)])
         if let app = ctx["app"] as? [String: Any], app["id"] == nil { ctx["app"] = nil }
         clampObject(&ctx, "os", [("name", 32), ("version", 32)])
-        clampObject(&ctx, "device", [("manufacturer", 64), ("model", 64), ("type", 16)])
+        clampObject(&ctx, "device", [("manufacturer", 64), ("model", 64), ("type", 16), ("brand", 64)])
+        clampObject(&ctx, "network", [("type", 16), ("carrier", 64), ("sim_country", 8), ("effective", 16)])
         if let raw = ctx["screen"] {
             if var screen = raw as? [String: Any] {
                 for name in ["w", "h"] {

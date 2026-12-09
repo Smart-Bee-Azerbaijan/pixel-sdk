@@ -2,6 +2,13 @@ import Foundation
 #if canImport(UIKit) && !os(watchOS)
 import UIKit
 #endif
+// Şəbəkə yolu (wifi / mobil, bahalı, Low Data Mode) və bildiriş icazəsi; ikisi də icazəsiz oxunur.
+#if canImport(Network)
+import Network
+#endif
+#if canImport(UserNotifications) && !os(macOS)
+import UserNotifications
+#endif
 // Reklam identifikatoru yalnız iOS / tvOS-da oxunur; macOS-da (testlər, körpülərin tip yoxlaması) bu modullar işlədilmir.
 #if canImport(AdSupport) && (os(iOS) || os(tvOS))
 import AdSupport
@@ -658,6 +665,12 @@ final class AppleEnv: Env {
         lock.unlock()
         ctx["locale"] = Util.localeTag(Locale.current.identifier)
         ctx["tz"] = TimeZone.current.identifier
+        // Dəyişə bilənlər hər topluda yenidən oxunur: şəbəkə yolu və bildiriş icazəsi (spec 5.4).
+        ctx["network"] = AppleEnv.network.context()
+        if let enabled = AppleEnv.notificationsEnabled(), var app = ctx["app"] as? [String: Any] {
+            app["notifications"] = enabled
+            ctx["app"] = app
+        }
         return ctx
     }
 
@@ -721,11 +734,13 @@ final class AppleEnv: Env {
         var app: [String: Any] = ["id": Bundle.main.bundleIdentifier ?? "unknown"]
         if let version = info["CFBundleShortVersionString"] as? String { app["version"] = version }
         if let build = info["CFBundleVersion"] as? String { app["build"] = build }
+        app["debuggable"] = isDebugBuild
+        app["distribution"] = distribution
         ctx["app"] = app
 
         let version = ProcessInfo.processInfo.operatingSystemVersion
         ctx["os"] = ["name": osName, "version": "\(version.majorVersion).\(version.minorVersion).\(version.patchVersion)"]
-        ctx["device"] = ["manufacturer": "Apple", "model": machine(), "type": deviceType]
+        ctx["device"] = ["manufacturer": "Apple", "model": machine(), "type": deviceType, "brand": "Apple", "emulator": isSimulator]
         return ctx
     }
 
@@ -794,5 +809,107 @@ final class AppleEnv: Env {
         return withUnsafePointer(to: &system.machine) { pointer in
             pointer.withMemoryRebound(to: CChar.self, capacity: Int(_SYS_NAMELEN)) { String(cString: $0) }
         }
+    }
+}
+
+// ---- Şəbəkə yolu və bildiriş icazəsi (spec 5.4, SDK 1.1+) ------------------------------------------------
+
+extension AppleEnv {
+    /// NWPathMonitor bir dəfə başladılır, son vəziyyət saxlanır: `deviceContext` sinxron oxuyur.
+    static let network = NetworkWatch()
+
+    static var isSimulator: Bool {
+        #if targetEnvironment(simulator)
+        return true
+        #else
+        return false
+        #endif
+    }
+
+    /// SDK tətbiqlə birlikdə yığılır (SwiftPM), ona görə DEBUG tətbiqin debug konfiqurasiyasına uyğun gəlir.
+    static var isDebugBuild: Bool {
+        #if DEBUG
+        return true
+        #else
+        return false
+        #endif
+    }
+
+    /// Paylama kanalı: simulyator, debug yığması, TestFlight (sandbox qəbzi) və ya App Store.
+    static var distribution: String {
+        #if targetEnvironment(simulator)
+        return "simulator"
+        #elseif DEBUG
+        return "debug"
+        #else
+        guard let url = Bundle.main.appStoreReceiptURL else { return "unknown" }
+        return url.lastPathComponent == "sandboxReceipt" ? "testflight" : "appstore"
+        #endif
+    }
+
+    private static let notificationsLock = NSLock()
+    private static var notificationsState: Bool?
+
+    /// Son məlum bildiriş icazəsi; hər çağırışda arxa fonda yenilənir (cavab asinxrondur). macOS testlərində
+    /// (tətbiq paketi yoxdur) UNUserNotificationCenter çökür, ona görə orada oxunmur.
+    static func notificationsEnabled() -> Bool? {
+        #if canImport(UserNotifications) && !os(macOS)
+        if Bundle.main.bundleIdentifier != nil {
+            UNUserNotificationCenter.current().getNotificationSettings { settings in
+                let enabled = settings.authorizationStatus != .denied && settings.authorizationStatus != .notDetermined
+                notificationsLock.lock()
+                notificationsState = enabled
+                notificationsLock.unlock()
+            }
+        }
+        notificationsLock.lock()
+        defer { notificationsLock.unlock() }
+        return notificationsState
+        #else
+        return nil
+        #endif
+    }
+}
+
+final class NetworkWatch {
+    private let lock = NSLock()
+    private var current: [String: Any] = ["type": "unknown"]
+    #if canImport(Network)
+    private let monitor = NWPathMonitor()
+    #endif
+
+    init() {
+        #if canImport(Network)
+        monitor.pathUpdateHandler = { [weak self] path in self?.update(path) }
+        monitor.start(queue: DispatchQueue(label: "az.smartbee.pixel.network", qos: .utility))
+        #endif
+    }
+
+    #if canImport(Network)
+    private func update(_ path: NWPath) {
+        var net: [String: Any] = [:]
+        if path.status != .satisfied {
+            net["type"] = "none"
+        } else if path.usesInterfaceType(.wifi) {
+            net["type"] = "wifi"
+        } else if path.usesInterfaceType(.cellular) {
+            net["type"] = "cellular"
+        } else if path.usesInterfaceType(.wiredEthernet) {
+            net["type"] = "ethernet"
+        } else {
+            net["type"] = "other"
+        }
+        net["metered"] = path.isExpensive
+        if #available(iOS 13, tvOS 13, watchOS 6, macOS 10.15, *) { net["save_data"] = path.isConstrained }
+        lock.lock()
+        current = net
+        lock.unlock()
+    }
+    #endif
+
+    func context() -> [String: Any] {
+        lock.lock()
+        defer { lock.unlock() }
+        return current
     }
 }

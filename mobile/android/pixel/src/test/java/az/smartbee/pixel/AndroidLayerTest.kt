@@ -7,6 +7,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.json.JSONObject
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -127,6 +128,21 @@ class AndroidLayerTest {
         assertTrue(ctx.getString("tz").isNotEmpty())
         assertTrue(ctx.getString("locale").isNotEmpty())
         assertFalse("reklam identifikatoru oxunmur", ctx.has("ids"))
+        // 1.1: şəbəkə, tətbiq və cihaz haqqında əlavə sahələr (spec 5.4).
+        val network = ctx.getJSONObject("network")
+        assertTrue(network.getString("type"), setOf("wifi", "cellular", "ethernet", "other", "none", "unknown").contains(network.getString("type")))
+        assertTrue(network.has("metered"))
+        val app = ctx.getJSONObject("app")
+        assertTrue(app.has("debuggable"))
+        assertTrue(app.getString("installed_at"), app.getString("installed_at").endsWith("Z"))
+        assertTrue(app.getString("updated_at").endsWith("Z"))
+        assertTrue(app.getBoolean("notifications"))
+        assertEquals(34, ctx.getJSONObject("os").getInt("api"))
+        assertTrue(ctx.getJSONObject("device").has("emulator"))
+        // Kontekst sxemin hədlərinə sığır və clamp sahələri saxlayır.
+        val clamped = Util.clampContext(JSONObject(ctx.toString()))
+        assertEquals(network.getString("type"), clamped.getJSONObject("network").getString("type"))
+        assertTrue(clamped.getJSONObject("app").has("debuggable"))
     }
 
     @Test
