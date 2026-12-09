@@ -1,6 +1,6 @@
 name: smartbee_pixel
 description: SmartBee Pixel SDK for Flutter. A thin wrapper over the native Android and iOS SDKs.
-version: 1.0.0
+version: 1.1.0
 homepage: https://c.cdnsb.net/docs
 repository: https://github.com/Smart-Bee-Azerbaijan/pixel-sdk/tree/main/mobile/flutter
 

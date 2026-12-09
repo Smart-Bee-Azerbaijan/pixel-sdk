@@ -9,7 +9,7 @@ import java.util.Locale
 import java.util.TimeZone
 import java.util.concurrent.atomic.AtomicInteger
 
-internal const val SDK_VERSION = "1.0.0"
+internal const val SDK_VERSION = "1.1.0"
 internal const val DEFAULT_ENDPOINT = "https://c.cdnsb.net"
 
 /**

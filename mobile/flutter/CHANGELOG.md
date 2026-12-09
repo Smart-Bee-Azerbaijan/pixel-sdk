@@ -1,3 +1,9 @@
+## 1.1.0
+
+- Context (spec 5.4): `ctx.network` (type, metered, save_data, vpn, carrier, sim_country), `app.installer` / `distribution` / `debuggable` / `installed_at` / `updated_at` / `notifications`, `os.api`, `device.brand` / `emulator`. No runtime permission is requested; the Android SDK manifest declares the normal `ACCESS_NETWORK_STATE` permission (removable with `tools:node="remove"`).
+- Android: app identifiers are matched by prefix on the server when the key's list contains `com.example.*`; nothing changes in the SDK API.
+- No public API changes; drop-in update for 1.0.0.
+
 ## 1.0.0
 
 - First public release.

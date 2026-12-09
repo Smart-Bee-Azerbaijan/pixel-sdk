@@ -7,7 +7,7 @@ const { createSmartBee } = require('./api.js');
 The version is read from package.json, so it cannot drift from the published package. The release script
 (mobile/release.mjs) still expects the version in this file in the form below and rewrites it on every release;
 a test checks that it equals package.json. Keep the next line exactly in this shape:
-export const VERSION = '1.0.0'
+export const VERSION = '1.1.0'
 */
 const VERSION = require('../package.json').version;
 
