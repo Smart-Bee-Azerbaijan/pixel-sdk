@@ -41,6 +41,12 @@ internal var SmartBee.testAdIds: (Context) -> AdIdLookup?
     get() = hookField("adIdFactory").get(null) as (Context) -> AdIdLookup?
     set(value) = hookField("adIdFactory").set(null, value)
 
+/** Saxta Play install referrer mənbəyi. */
+internal var SmartBee.testReferrers: (Context) -> ReferrerLookup?
+    @Suppress("UNCHECKED_CAST")
+    get() = hookField("referrerFactory").get(null) as (Context) -> ReferrerLookup?
+    set(value) = hookField("referrerFactory").set(null, value)
+
 /** İşçi axındakı bütün gözləyən işlər bitənə qədər gözləyir. */
 internal fun SmartBee.testAwaitIdle() = hookCall("awaitIdle")
 

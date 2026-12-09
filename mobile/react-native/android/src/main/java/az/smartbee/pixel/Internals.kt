@@ -139,6 +139,9 @@ internal interface Env {
     /** Reklam identifikatorunun (GAID) mənbəyi; platformada yoxdursa null. */
     fun adIdLookup(): AdIdLookup? = null
 
+    /** Play install referrer-in mənbəyi (PROTOCOL.md 10.2); platformada (və ya tətbiqdə kitabxana) yoxdursa null. */
+    fun referrerLookup(): ReferrerLookup? = null
+
     /**
      * Bloklaya bilən `work`-u nüvənin axınından kənarda icra edir, bitəndən sonra `done`-u nüvənin axınında çağırır.
      * Susmaya görə (testlərdə) hər ikisi yerindəcə icra olunur.
@@ -150,6 +153,11 @@ internal interface Env {
 
     /** `work`-u `delayMs` sonra nüvənin axınında icra edir. Susmaya görə (testlərdə) heç nə etmir. */
     fun later(delayMs: Long, work: () -> Unit) {}
+
+    /** `work`-u tətbiqin əsas axınında icra edir (tətbiqin dinləyiciləri üçün). Susmaya görə (testlərdə) yerindəcə. */
+    fun main(work: () -> Unit) {
+        work()
+    }
 
     /** [0, 1) aralığında təsadüfi ədəd (fasilələrin kənarlaşması üçün). */
     fun random(): Double = Math.random()
@@ -382,6 +390,20 @@ internal class AdInfo(val id: String?, val limitAdTracking: Boolean)
  */
 internal fun interface AdIdLookup {
     fun read(): AdInfo?
+}
+
+/**
+ * Play Install Referrer API-nin verdiyi dəyərlər (PROTOCOL.md 10.2): referrer sətri (`sb_click=…&utm_source=…`) və
+ * klikin / quraşdırmanın başlanma vaxtı, Unix saniyəsi ilə (API bilmirsə 0).
+ */
+internal class ReferrerInfo(val referrer: String?, val clickAtSec: Long, val installAtSec: Long)
+
+/**
+ * Play install referrer-ini oxuyur. Çağırış bloklayır (Play xidmətinə qoşulur) və istisna ata bilər, ona görə yalnız
+ * [Env.offload] ilə işlədilir. Mənbə yoxdursa (tətbiqdə Google kitabxanası yoxdur) null qaytarır.
+ */
+internal fun interface ReferrerLookup {
+    fun read(): ReferrerInfo?
 }
 
 /**
@@ -683,6 +705,16 @@ internal object Util {
         "fbclid", "gclid", "gbraid", "wbraid", "ttclid", "msclkid", "dclid", "twclid", "yclid", "li_fat_id",
         "sccid", "rdt_cid", "_gl", "mc_eid", "srsltid", "epik", "gad_source",
     )
+
+    /**
+     * Kollektorun öz izləmə linkinin klik ID-si (PROTOCOL.md 10.1): Play install referrer-indəki `sb_click` parametri.
+     * Reklam platformasının identifikatoru deyil, ona görə [CLICK_IDS]-də yoxdur və reklam razılığı geri alınanda silinmir.
+     */
+    const val SB_CLICK = "sb_click"
+    val CLICK_ID_RE = Regex("^[a-z0-9]{16}$")
+
+    /** `AppInstall`-ın `referrer` xüsusiyyətinin ən böyük uzunluğu (PROTOCOL.md 10.2). */
+    const val MAX_REFERRER = 1024
 
     private val VERSION_RE = Regex("^(\\d+)\\.(\\d+)\\.(\\d+)$")
 
@@ -2754,6 +2786,30 @@ internal object Util {
      * və matris parametrlərindən də çıxır. Artıq təmizlənmiş ünvanın qalan hissələri dəyişmir.
      */
     fun stripClickIds(url: String, extraStrip: Set<String> = emptySet()): String = cleanUrl(url, extraStrip, ads = false)
+
+    /**
+     * Play install referrer-i (`sb_click=…&utm_source=…`, başda `?` olmadan) `AppInstall`-ın `referrer` xüsusiyyəti üçün:
+     * ünvanın query hissəsi ilə eyni qaydalarla təmizlənir (PROTOCOL.md 6.1, 10.2: həssas parametrlər silinir, `utm_*` və
+     * `sb_click` qalır, klik ID-ləri yalnız `ads` ilə qalır) və [MAX_REFERRER] simvola kəsilir. [MAX_URL_LENGTH]-dən uzun
+     * sətir təmizlənməzdən əvvəl kəsilir.
+     */
+    fun cleanReferrer(referrer: String, extraStrip: Set<String> = emptySet(), ads: Boolean = true): String =
+        cut(cleanQuery(cut(referrer, MAX_URL_LENGTH), extraStrip, ads, 0, 0), MAX_REFERRER)
+
+    /**
+     * Referrer-dəki `sb_click` dəyəri ([campaignOf] kimi açılır, təkrarlanan adın sonuncusu götürülür); yoxdursa və ya
+     * [CLICK_ID_RE]-yə uymursa null.
+     */
+    fun referrerClickId(referrer: String): String? {
+        var found: String? = null
+        for (part in referrer.substringBefore('#').split('&')) {
+            val eq = part.indexOf('=')
+            if (eq < 0) continue
+            if ((decodeURIComponent(part.substring(0, eq)) ?: continue) != SB_CLICK) continue
+            found = decodeURIComponent(part.substring(eq + 1).replace('+', ' ')) ?: continue
+        }
+        return found?.takeIf { CLICK_ID_RE.matches(it) }
+    }
 
     /**
      * Kampaniya dəyəri (tracker: `scrubValue` + `cut`): JWT `[redacted]` olur, dəyər ünvandırsa o da təmizlənir,

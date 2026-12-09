@@ -95,6 +95,35 @@ Every batch carries `ctx.network` (`type`: wifi / cellular / ethernet / other / 
 - **Google Play.** If the GAID is collected, the advertising ID ("Device or other IDs") must be declared in the "Data safety" form in Play Console and the "Advertising ID" declaration must be filled in.
 - If the user has limited ad tracking on the device or has deleted the advertising ID, the GAID is not sent. The value is read on a background thread and is refreshed every time the app comes to the foreground (the user can reset it). The first send of the process waits at most 2.5 seconds for the first read, so that `AppInstall` / `AppOpen` do not go out without the GAID; event collection is not blocked during this time.
 
+## Install attribution
+
+A tracking link (`https://c.cdnsb.net/l/{slug}`, created in the admin panel) records the click and sends the visitor to Google Play with a `referrer` parameter. At the first launch the SDK reads that referrer and sends it with `AppInstall`; the server links the install to the click and tells the app which deep link the click carried ([spec/PROTOCOL.md](../../spec/PROTOCOL.md), section 10). Nothing here is required for ordinary event collection: without tracking links and without the library below the SDK behaves exactly as before.
+
+- **Library (optional).** The SDK does not bring in Google's Play Install Referrer library. To read the referrer, add it to the app; the SDK calls it by reflection, and when it is missing nothing is read and nothing breaks:
+
+  ```kotlin
+  implementation("com.android.installreferrer:installreferrer:2.2")
+  ```
+
+  No permission is needed. The SDK ships the R8 / ProGuard rules that keep the library's API names (`consumer-rules.pro`).
+- **What is sent.** Only at the first launch (the one that sends `AppInstall`) and only once per install (a flag is stored, the referrer is never read again). `AppInstall` gets `referrer` (the referrer string, cleaned by the common query-string rules of [spec/PROTOCOL.md](../../spec/PROTOCOL.md) 6.1: sensitive parameters are removed, `utm_*` and `sb_click` are kept, platform click IDs only with ads consent; at most 1024 characters), `referrer_click_at` and `referrer_install_at` (ISO 8601 UTC; absent when Play reports `0`), `referrer_source: "play"` and, when the referrer carries `sb_click` (the click ID of the tracking link, 16 lower-case letters and digits), `click_id`. The read runs on a background thread, never on the main thread; `AppInstall` waits for it at most 5 seconds and then goes out without these properties (a result that arrives later only feeds the campaign). When Play reports no referrer (organic install, sideload, another store), the library is missing or the call fails, none of the properties is present and `AppInstall` is sent as before. These are system properties: they do not pass through the `props` key filter and cannot be overridden by app-supplied parameters.
+- **First-touch campaign.** The UTM parameters and click IDs of the referrer become the stored campaign (`ctx.campaign`, 90 days) when no campaign is stored yet (an expired one counts as absent); a deep link opened later replaces it as usual (last touch). Play's organic referrer (`utm_source=google-play&utm_medium=organic`, with no `sb_click` and no click ID) is not stored as a campaign — it would shadow the server's attribution for 90 days — although `AppInstall` still carries it in `referrer`. `sb_click` is stored with it as `ctx.campaign.sb_click` and, unlike the 17 advertising click IDs, is kept when ads consent is withdrawn: it is the collector's own identifier, not a platform's. The raw referrer is never written to disk; without ads consent no platform click ID of the referrer reaches the disk or the server, and when ads consent is withdrawn later the `referrer` property of a queued `AppInstall` and the stored deferred deep link are cleaned of click IDs on disk too (UTM parameters, `sb_click`, `click_id` and the timestamps stay).
+- **Deferred deep link.** When the server matches the install to a click, the response of that batch carries the link's deep link, the click's campaign and the `method`: `referrer` (deterministic, by `click_id`) or `probabilistic` (the most recent click from the same IP with a compatible device within 24 hours; it can be wrong). An `install` object whose `method` is not one of these two values is ignored. The campaign is stored as the first touch when none is stored yet (`sb_click` from the campaign or, failing that, the response's `click_id`; UTM values first, click IDs only with ads consent and only up to about 6 KB). The deep link is handed to the app through `onDeferredDeepLink`, once per install, on the main thread: a listener registered after the response arrived (also after a restart) is called right away; the stored value is deleted before the listener runs and is never delivered twice, not after `reset()` and not after a consent change (the install response is processed once, whatever the server answers later). `null` removes the listener; a link that arrives while no listener is registered waits for the next one. The link is cleaned by the URL rules and limited to 8192 characters (a longer or non-string value means no link, while `method` and the campaign are still kept); the SDK does not open it.
+
+  ```kotlin
+  SmartBee.onDeferredDeepLink { deepLink, method ->
+      // deepLink: "/promo/summer", "https://shop.az/promo/summer" or "myapp://promo/summer"
+      // method: "referrer" (deterministic) or "probabilistic" (a guess)
+      if (method == "referrer") router.open(deepLink)
+  }
+  SmartBee.onDeferredDeepLink(null)   // removes the listener
+  ```
+
+  ```java
+  SmartBee.setDeferredDeepLinkListener((deepLink, method) -> router.open(deepLink));
+  SmartBee.setDeferredDeepLinkListener(null);   // removes the listener
+  ```
+
 ## Structure
 
 | File | Contents |
@@ -102,7 +131,7 @@ Every batch carries `ctx.network` (`type`: wifi / cellular / ethernet / other / 
 | `SmartBee.kt` | Public API (`SmartBee`, `SmartBeeOptions`, `SmartBeeConsent`, `smartBeeOptions`), a single background thread, the Activity lifecycle |
 | `Core.kt` | All the logic; does not depend on Android, verified with JVM tests |
 | `Internals.kt` | Interfaces, remote configuration, sanitization and hash helpers |
-| `AndroidImpl.kt` | SQLite database (queue and storage, excluded from backup), HTTPS transport, device context, reading the advertising ID |
+| `AndroidImpl.kt` | SQLite database (queue and storage, excluded from backup), HTTPS transport, device context, reading the advertising ID and the Play install referrer |
 
 ## Build and test
 
@@ -118,6 +147,5 @@ The automatic `ScreenView` takes the Activity class name as the screen name. In 
 
 ## Not in this version
 
-- Play Install Referrer: it requires a dependency on a Google library.
 - Publishing to Maven Central (the package is currently served from the `https://c.cdnsb.net/maven` repo: `az.smartbee:pixel`).
 - Tests that run on a device / emulator (instrumented).

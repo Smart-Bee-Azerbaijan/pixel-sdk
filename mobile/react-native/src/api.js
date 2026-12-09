@@ -6,6 +6,9 @@
 /** The project key format (spec/PROTOCOL.md, section 2). */
 const KEY_RE = /^[a-z0-9]{8,16}$/;
 
+/** The native event that carries the deferred deep link as `{ deepLink, method }` (the same name in both native bridges). */
+const DEFERRED_DEEP_LINK_EVENT = 'SmartBeeDeferredDeepLink';
+
 /** Returns a plain JSON object that can cross the bridge, or null when the value cannot be converted. */
 function jsonObject(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
@@ -29,6 +32,9 @@ function jsonObject(value) {
  * @param {string} [deps.version] the wrapper version
  * @param {string} [deps.platform] `Platform.OS`
  * @param {{ getInitialURL(): Promise<string|null>, addEventListener(type: string, handler: (event: { url: string }) => void): unknown }} [deps.linking]
+ * @param {() => ({ addListener(type: string, handler: (body: unknown) => void): { remove(): void } } | null)} [deps.emitter]
+ *   creates the event emitter of the native module (`new NativeEventEmitter(NativeModules.SmartBeePixel)`); called on the
+ *   first `onDeferredDeepLink(fn)` at the earliest
  */
 function createSmartBee(native, deps) {
   const d = deps && typeof deps === 'object' ? deps : {};
@@ -37,10 +43,20 @@ function createSmartBee(native, deps) {
   const version = typeof d.version === 'string' ? d.version : '';
   const platform = typeof d.platform === 'string' ? d.platform : '';
   const linking = d.linking || null;
+  const makeEmitter = typeof d.emitter === 'function' ? d.emitter : null;
 
   let missingWarned = false;
   let initCalled = false;
   let linksWatched = false;
+
+  // The deferred deep link of a tracking-link install (spec/PROTOCOL.md, section 10.5). The native bridge registers with
+  // the native SDK as soon as it exists and keeps a link that arrives before JavaScript listens; on the first
+  // onDeferredDeepLink(fn) this side subscribes to the native event and asks for that stored link once. A link that
+  // reaches JavaScript while no listener is set waits here for the next one.
+  let linkListener = null;
+  let linkSubscription = null;
+  let bufferedLink = null;
+  let linkWarned = false;
 
   /** A warning that must never break the app, even when the logger itself throws. */
   function say(message) {
@@ -130,6 +146,68 @@ function createSmartBee(native, deps) {
     } catch (_error) {
       // Without Linking, links are simply not observed; handleDeepLink() still works.
     }
+  }
+
+  /** `{ deepLink, method }` with two non-empty strings, or null. */
+  function linkOf(value) {
+    if (!value || typeof value !== 'object') return null;
+    const { deepLink, method } = value;
+    if (typeof deepLink !== 'string' || deepLink === '' || typeof method !== 'string' || method === '') return null;
+    return { deepLink, method };
+  }
+
+  /** Hands a link to the listener, or keeps it for the next one. */
+  function deliverLink(value) {
+    const link = linkOf(value);
+    if (link === null) return;
+    const listener = linkListener;
+    if (listener === null) {
+      bufferedLink = link;
+      return;
+    }
+    bufferedLink = null;
+    try {
+      listener(link.deepLink, link.method);
+    } catch (error) {
+      debug('onDeferredDeepLink: the listener threw: ' + (error && error.message ? error.message : String(error)));
+    }
+  }
+
+  function unwatchLink() {
+    const subscription = linkSubscription;
+    linkSubscription = null;
+    if (subscription === null) return;
+    try {
+      subscription.remove();
+    } catch (_error) {
+      // The bridge then still counts a listener: a link comes as the event and waits here instead of in the bridge.
+    }
+  }
+
+  /** Subscribes to the native event (once per registration) and fetches a link that arrived earlier. */
+  function watchLink() {
+    if (linkSubscription !== null) return;
+    if (native && typeof native.start === 'function' && typeof native.getPendingDeferredDeepLink !== 'function') {
+      // The JavaScript package was updated without rebuilding the app.
+      if (!linkWarned) {
+        linkWarned = true;
+        say('onDeferredDeepLink needs the native module of this package version; rebuild the app (run "pod install" for iOS).');
+      }
+      return;
+    }
+    if (!available('getPendingDeferredDeepLink')) return;
+    let subscription = null;
+    try {
+      const emitter = makeEmitter === null ? null : makeEmitter();
+      if (emitter && typeof emitter.addListener === 'function') subscription = emitter.addListener(DEFERRED_DEEP_LINK_EVENT, deliverLink);
+    } catch (error) {
+      debug('onDeferredDeepLink: the event emitter is not available: ' + (error && error.message ? error.message : String(error)));
+    }
+    // Without the emitter only a link that arrived before this call can be fetched; `remove` keeps the bookkeeping uniform.
+    linkSubscription = subscription && typeof subscription.remove === 'function' ? subscription : { remove() {} };
+    // The bridge sees the subscription (addListener above) before this request: a link it received earlier is answered
+    // here exactly once, a link it receives from now on comes as the event.
+    Promise.resolve(call('getPendingDeferredDeepLink')).then(deliverLink, () => {});
   }
 
   return {
@@ -247,6 +325,30 @@ function createSmartBee(native, deps) {
       call('handleDeepLink', checked);
     },
 
+    /**
+     * Registers the listener for the deferred deep link of an install that came from a tracking link (spec 10.5):
+     * `listener(deepLink, method)`, called at most once per install, also when it is registered after the link arrived
+     * (then right after registration, asynchronously). `null` removes it. The SDK does not open the link.
+     */
+    onDeferredDeepLink(listener) {
+      try {
+        if (listener === null || listener === undefined) {
+          linkListener = null;
+          unwatchLink();
+          return;
+        }
+        if (typeof listener !== 'function') {
+          debug('onDeferredDeepLink: expected a function or null; the call is ignored');
+          return;
+        }
+        linkListener = listener;
+        if (bufferedLink !== null) deliverLink(bufferedLink);
+        watchLink();
+      } catch (error) {
+        debug('onDeferredDeepLink failed: ' + (error && error.message ? error.message : String(error)));
+      }
+    },
+
     /** The current anonymous id; null when the SDK has not started yet or analytics consent is missing. */
     async getAnonymousId() {
       try {
@@ -261,3 +363,4 @@ function createSmartBee(native, deps) {
 }
 
 exports.createSmartBee = createSmartBee;
+exports.DEFERRED_DEEP_LINK_EVENT = DEFERRED_DEEP_LINK_EVENT;

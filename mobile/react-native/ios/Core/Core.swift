@@ -41,6 +41,17 @@ final class Core {
     static let consentUnreadable = "??"
     static let attAuthorized = "authorized"
     static let attStatuses: Set<String> = ["authorized", "denied", "restricted", "not_determined"]
+    /// Apple Search Ads atribusiya nişanının `AppInstall`-dakı adı və ən böyük uzunluğu (PROTOCOL.md 10.3).
+    static let adsTokenProp = "ads_token"
+    static let maxAdsTokenLength = 1024
+    /// Kollektorun öz klik identifikatoru kampaniyada (PROTOCOL.md 10.2, 10.5): reklam platformalarının klik
+    /// ID-lərindən fərqli olaraq reklam razılığı geri alınanda silinmir.
+    static let sbClick = "sb_click"
+    /// Cavabın `install.method` dəyərinin icazəli dəyərləri (PROTOCOL.md 10.4); başqa dəyərli obyekt nəzərə alınmır.
+    static let installMethods: Set<String> = ["referrer", "probabilistic"]
+    /// Cavabdan saxlanan ilk toxunuş kampaniyasının ən böyük ölçüsü (JSON, bayt): kontekst həddindən (`maxCtxBytes`)
+    /// kiçik qalsın deyə klik ID-ləri yalnız bu həddə qədər əlavə olunur.
+    static let maxInstallCampaignBytes = 6_000
 
     enum Keys {
         static let anon = "anon_id"
@@ -58,6 +69,11 @@ final class Core {
         static let keyOffAt = "key_off_at"
         /// Tanınan kodu olmayan `4xx` ilə ardıcıl rədd olunan toplunun vəziyyəti (bax `Stuck`).
         static let stuck = "stuck"
+        /// Quraşdırma atribusiyası (PROTOCOL.md 10.5): serverin verdiyi üsul (`referrer` / `probabilistic`; varlığı
+        /// cavabın bu quraşdırma üçün artıq emal olunduğunu göstərir) və tətbiqə hələ verilməmiş təxirə salınmış
+        /// dərin keçid (verilən kimi silinir). `reset` və razılığın dəyişməsi bunlara toxunmur: quraşdırma birdir.
+        static let installMethod = "install_method"
+        static let installLink = "install_link"
     }
 
     /// Tanınan `error` kodu olmayan `4xx` cavabı ilə ardıcıl rədd olunan toplunun vəziyyəti (yaddaşda `Keys.stuck`
@@ -134,6 +150,8 @@ final class Core {
     private let mark: ConsentMark?
     /// Növbədə reklam məlumatı daşıyan sətir ola bilər (bax `scrubQueue`).
     private var adRows = true
+    /// Növbədə `ads_token` daşıyan sətir (`AppInstall`) ola bilər: reklam razılığı geri alınanda silinir (bax `scrubQueue`).
+    private var tokenRows = true
     /// `initialize`-in `consent` seçimi. Sonrakı `setConsent` onu əvəz edir (yeni açıq seçim daha təzədir).
     private var initConsent: SmartBeeConsent?
     /// Təkrar `initialize` çağırışının qoyduğu məhdudiyyətlər: yalnız sərtləşdirir, növbəti `setConsent`-ə qədər qalır.
@@ -165,6 +183,8 @@ final class Core {
     private var started = false
     /// «Yeni versiya var» xəbərdarlığı artıq yazılıb (proses boyu bir dəfə yazılır).
     private var updateNoticed = false
+    /// Təxirə salınmış dərin keçidin dinləyicisi (`SmartBee.onDeferredDeepLink`); əsas axına keçidi `SmartBee` edir.
+    private var linkListener: ((String, String) -> Void)?
 
     /// `gate`: açıq çağırışların çağıran axında dərhal qoyduğu razılıq qadağaları (bax `ConsentGate`).
     /// `mark`: çağıran axında diskə yazılmış, hələ icra olunmamış rədd nişanı (bax `ConsentMark`); `start` onu tətbiq edir.
@@ -204,6 +224,10 @@ final class Core {
     var paused: Bool { return keyOff }
 
     private var autoEvents: Bool { return options.autoEvents }
+
+    /// Reklam razılığı var (və çağıran axında geri alınmayıb). İzləmə icazəsindən (ATT) asılı deyil: Apple Search Ads
+    /// nişanı (`ads_token`) yalnız buna bağlıdır, cihaz identifikatorları və klik ID-ləri isə `adState().eligible`-ə.
+    private var adsConsent: Bool { return ads && !gate.adsDenied }
 
     private func log(_ message: String) {
         if options.debug { env.log(message) }
@@ -282,10 +306,10 @@ final class Core {
         if !config.enabled { clearQueue() }
         if !ads || mark?.scrub == true {
             scrubCampaign()
-            scrubQueue()
+            scrubQueue(withdrawn: true)
         } else if queue.count > 0, analytics, !undecided, !dormant(), !adState().eligible {
             // Əvvəlki işə düşmədən qalan sətirlər: izləmə icazəsi bu arada geri alınıbsa reklam məlumatı diskdə qalmır.
-            scrubQueue()
+            scrubQueue(withdrawn: !adsConsent)
         }
         noticeUpdate()
         lifecycleVersionEvents()
@@ -371,6 +395,9 @@ final class Core {
         store = disk
         undecided = false
         wipeStored()
+        // Təxirə salınmış dərin keçid quraşdırmaya aiddir və qalır, amma bu yol `scrubCampaign`-dən keçmir: klik ID-ləri
+        // ondan da indi çıxır (`store` artıq diskdir). Android ilə eyni qayda.
+        scrubDeferredLink()
         userId = nil
         lastLink = nil
     }
@@ -400,7 +427,8 @@ final class Core {
             bind()
             let ctx = context()
             let strip = config.stripParams
-            for payload in held { queue.add(ctx: ctx, payload: adsOn ? payload : Core.cleanedPayload(payload, strip: strip)) }
+            let keepToken = adsConsent
+            for payload in held { queue.add(ctx: ctx, payload: adsOn ? payload : Core.cleanedPayload(payload, strip: strip, keepToken: keepToken)) }
             trimQueue()
             held.removeAll()
         }
@@ -419,7 +447,7 @@ final class Core {
         store.put(Keys.anon, anonId)
         if !ads {
             scrubCampaign()
-            scrubQueue()
+            scrubQueue(withdrawn: true)
         }
         // Razılıq SDK başlayandan sonra verilibsə AppInstall / AppUpdate indi qiymətləndirilir (yenə bir dəfə).
         lifecycleVersionEvents()
@@ -440,7 +468,17 @@ final class Core {
             let parts = previous.split(separator: "|", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
             track("AppUpdate", props: ["previous_version": parts.first ?? "", "previous_build": parts.count > 1 ? parts[1] : ""], eventId: nil, origin: Core.originAuto)
         } else {
-            track("AppInstall", props: nil, eventId: nil, origin: Core.originAuto)
+            // İlk açılış: Apple Search Ads atribusiya nişanı (iOS 14.3+, PROTOCOL.md 10.3) `AppInstall` ilə yalnız reklam
+            // razılığı olanda gedir; izləmə icazəsindən (ATT) asılı deyil (Apple onu icazəsiz verir, cihaz identifikatoru
+            // deyil). Razılıq yoxdursa nişan heç oxunmur. Adı «token» qaydası ilə atılmasın deyə `props` təmizləməsindən
+            // sonra əlavə olunur (bax `track`); göndərişə qədər razılıq geri alınsa klik ID-ləri kimi növbədən də silinir
+            // (bax `scrubQueue`, `withoutClickIds`).
+            var system: [String: Any]?
+            if adsConsent, let raw = env.attributionToken() {
+                let token = Util.text(raw, limit: Core.maxAdsTokenLength)
+                if !token.isEmpty { system = [Core.adsTokenProp: token] }
+            }
+            track("AppInstall", props: nil, eventId: nil, origin: Core.originAuto, system: system)
         }
     }
 
@@ -448,7 +486,9 @@ final class Core {
 
     /// `at`: eventin vaxtı (Unix, ms). Verilməyibsə indiki vaxt götürülür; `SmartBee` onu çağırış anında
     /// qeyd edir ki, növbə yavaş göndərişlə məşğul olanda event gec vaxtla damğalanmasın.
-    func track(_ name: String?, props: [String: Any?]?, eventId: String?, origin: String = Core.originCode, at: Int64? = nil) {
+    /// `system`: SDK-nın özünün əlavə etdiyi, `props` təmizləməsindən keçməyən sahələr (`ads_token`); istifadəçinin
+    /// eyni adlı açarı əvəz olunur.
+    func track(_ name: String?, props: [String: Any?]?, eventId: String?, origin: String = Core.originCode, at: Int64? = nil, system: [String: Any]? = nil) {
         guard started, analytics, !dormant() else { return }
         guard let name = name, Util.isValidName(name) else {
             log("invalid event name")
@@ -467,7 +507,14 @@ final class Core {
         // Mətn dəyəri ünvandırsa ünvan kimi təmizlənir: konfiqin `strip_params` siyahısı ilə; klik ID-ləri yalnız toplu
         // reklama yararlı olanda (reklam razılığı və izləmə icazəsi var, bax `adState`) qalır.
         let adsOn = adState().eligible
-        if let cleaned = Util.cleanObject(props, log: log, extra: config.stripParams, ads: adsOn) { event["props"] = cleaned }
+        var cleaned = Util.cleanObject(props, log: log, extra: config.stripParams, ads: adsOn)
+        if let system = system, !system.isEmpty {
+            var merged = cleaned ?? [:]
+            for (field, value) in system { merged[field] = value }
+            cleaned = merged
+            if system[Core.adsTokenProp] != nil { tokenRows = true }
+        }
+        if let cleaned = cleaned { event["props"] = cleaned }
         enqueue(event)
     }
 
@@ -539,7 +586,7 @@ final class Core {
             applyConsent(was: was)
         } else if !ads {
             scrubCampaign()
-            scrubQueue()
+            scrubQueue(withdrawn: true)
         }
     }
 
@@ -618,6 +665,118 @@ final class Core {
             // Reklama yararlı deyilsə klik ID-ləri ünvanda da qalmır (kontekstin `campaign` hissəsi ilə eyni qayda).
             let shown = Util.cleanUrl(url, extraStrip: config.stripParams, ads: adsOn)
             track("DeepLinkOpen", props: ["url": shown], eventId: nil, origin: Core.originAuto, at: at)
+        }
+    }
+
+    // MARK: - Quraşdırma atribusiyası (PROTOCOL.md 10.5)
+
+    /// Qəbul olunmuş toplunun cavabındakı `install` obyekti: `method` (yalnız `installMethods`) və `deep_link` bu
+    /// quraşdırma üçün bir dəfə saxlanır (keçid ən çox `Util.maxUrlLength` simvol, ünvan qaydaları ilə təmizlənir),
+    /// `campaign` saxlanmış (və köhnəlməmiş) kampaniya yoxdursa ilk toxunuş kimi yazılır (`sb_click` ilə; klik ID-ləri
+    /// yalnız toplu reklama yararlı olanda). Dinləyici varsa keçid dərhal verilir. Sonrakı (təkrar göndərilmiş toplunun)
+    /// cavabları nəzərə alınmır.
+    private func handleInstall(_ body: String) {
+        if store.get(Keys.installMethod) != nil || !body.contains("\"install\"") { return }
+        guard let response = Util.parseObject(body), let install = response["install"] as? [String: Any] else { return }
+        guard let method = install["method"] as? String, Core.installMethods.contains(method) else {
+            log("install response with an unknown method, ignored")
+            return
+        }
+        store.put(Keys.installMethod, method)
+        let state = adState()
+        if let raw = install["deep_link"] as? String, !raw.isEmpty {
+            if raw.utf16.count > Util.maxUrlLength {
+                log("deferred deep link is longer than \(Util.maxUrlLength) characters, ignored")
+            } else {
+                let link = Util.cleanUrl(raw, extraStrip: config.stripParams, ads: state.eligible)
+                if !link.isEmpty { store.put(Keys.installLink, link) }
+            }
+        }
+        // İlk toxunuş: `campaign(state)` köhnəlmiş və pozulmuş kampaniyanı yox sayır (və silir).
+        if campaign(state) == nil,
+           let first = Core.installCampaign(install, ads: state.eligible, strip: config.stripParams),
+           let json = Util.jsonString(first) {
+            store.put(Keys.campaign, json)
+            store.put(Keys.campaignAt, String(env.now()))
+        }
+        log("install attributed to a tracking link (\(method))")
+        deliverDeferredLink()
+    }
+
+    /// Cavabın `campaign` obyektindən saxlanılası kampaniya: əvvəl UTM adları və `sb_click` (kampaniyada yoxdursa
+    /// `click_id`-dən), sonra (`ads` olduqda) klik ID-ləri sabit sırada, JSON ölçüsü `maxInstallCampaignBytes`-i keçənə
+    /// qədər. Dəyərlər keçiddəki kampaniya kimi təmizlənir (bax `Util.campaignOf`; ən çox 512 simvol). Sətir olmayan, boş
+    /// və `Util.maxUrlLength`-dən uzun dəyərlər və tanınmayan adlar (`utm_id` daxil) atılır.
+    private static func installCampaign(_ install: [String: Any], ads: Bool, strip: Set<String>) -> [String: Any]? {
+        let given = install["campaign"] as? [String: Any] ?? [:]
+        // Sətir olmayan və həddən uzun dəyərlər təmizlənmədən əvvəl atılır: iş həcmi məhduddur.
+        func value(_ name: String) -> String? {
+            guard let text = given[name] as? String, !text.isEmpty, text.utf16.count <= Util.maxUrlLength else { return nil }
+            return text
+        }
+        var out: [String: Any] = [:]
+        for name in given.keys where Util.isUtmName(name) {
+            guard let text = value(name) else { continue }
+            let cleaned = Util.campaignValue(text, extraStrip: strip, ads: ads, utm: true)
+            if !cleaned.isEmpty { out[name] = cleaned }
+        }
+        var click = value(Core.sbClick) ?? ""
+        if !Util.isValidId(click) { click = install["click_id"] as? String ?? "" }
+        if Util.isValidId(click) { out[Core.sbClick] = click }
+        if ads {
+            for name in Util.clickIds {
+                guard let text = value(name) else { continue }
+                let cleaned = Util.campaignValue(text, extraStrip: strip, ads: true, utm: false)
+                if cleaned.isEmpty { continue }
+                var next = out
+                next[name] = cleaned
+                guard let json = Util.jsonString(next), json.utf8.count <= Core.maxInstallCampaignBytes else { break }
+                out = next
+            }
+        }
+        return out.isEmpty ? nil : out
+    }
+
+    /// Təxirə salınmış dərin keçidin dinləyicisi (`SmartBee.onDeferredDeepLink`); `nil` dinləyicini götürür. Saxlanmış,
+    /// hələ verilməmiş keçid varsa dərhal verilir.
+    func onDeferredDeepLink(_ listener: ((String, String) -> Void)?) {
+        linkListener = listener
+        deliverDeferredLink()
+    }
+
+    /// Saxlanmış keçidi dinləyiciyə bir dəfə verir: dəyər çağırışdan əvvəl silinir, ona görə heç vaxt iki dəfə verilmir
+    /// (`reset`, razılığın dəyişməsi və ya yeni proses onu geri qaytarmır). Toplu bu an reklama yararlı deyilsə (izləmə
+    /// icazəsi saxlanandan sonra geri alınıb) klik ID-ləri verilməzdən əvvəl çıxır. SDK növbəsində çağırılır; əsas axına
+    /// keçidi `SmartBee` edir.
+    private func deliverDeferredLink() {
+        guard started, let listener = linkListener, var link = store.get(Keys.installLink) else { return }
+        let method = store.get(Keys.installMethod) ?? ""
+        store.remove(Keys.installLink)
+        if !adState().eligible { link = Util.stripClickIds(link, extraStrip: config.stripParams) }
+        if link.isEmpty { return }
+        listener(link, method)
+    }
+
+    /// Əsas axındakı çağırış köhnəlmiş dinləyiciyə düşübsə (`SmartBee` keçid silinəndən sonra, çağırışdan əvvəl dinləyicini
+    /// dəyişib və ya götürüb) keçid geri qoyulur: yalnız quraşdırmanın cavabı emal olunubsa (`installMethod` var) və başqa
+    /// keçid gözləmirsə. `method` müqayisə olunmur, verilişdə saxlanmış üsul işlədilir (Android ilə eyni qayda). Sonra
+    /// indiki dinləyiciyə yenidən cəhd olunur.
+    func restoreDeferredLink(_ link: String, method: String) {
+        guard started, !link.isEmpty, store.get(Keys.installMethod) != nil, store.get(Keys.installLink) == nil else { return }
+        store.put(Keys.installLink, link)
+        deliverDeferredLink()
+    }
+
+    /// Reklam razılığı yoxdur: saxlanmış, hələ verilməmiş dərin keçid klik ID-lərsiz yenidən təmizlənir (qalanı dəyişmir,
+    /// bax `Util.stripClickIds`); boş qalsa silinir. `scrubCampaign` ilə birlikdə işləyir.
+    private func scrubDeferredLink() {
+        guard let link = store.get(Keys.installLink) else { return }
+        let cleaned = Util.stripClickIds(link, extraStrip: config.stripParams)
+        if cleaned == link { return }
+        if cleaned.isEmpty {
+            store.remove(Keys.installLink)
+        } else {
+            store.put(Keys.installLink, cleaned)
         }
     }
 
@@ -759,8 +918,9 @@ final class Core {
         return out.isEmpty ? nil : out
     }
 
-    /// Reklam razılığı yoxdur: saxlanmış kampaniyadan klik ID-ləri diskdən də silinir.
+    /// Reklam razılığı yoxdur: saxlanmış kampaniyadan (və təxirə salınmış dərin keçiddən) klik ID-ləri diskdən də silinir.
     private func scrubCampaign() {
+        scrubDeferredLink()
         guard let saved = store.get(Keys.campaign) else { return }
         guard var parsed = Util.parseObject(saved) else {
             dropCampaign()
@@ -871,7 +1031,7 @@ final class Core {
             let state = adState()
             var rewritten: [String: String] = [:]
             // Reklama yararlı deyilsə reklam məlumatı növbədəki sətirlərdən də (diskdən) silinir.
-            if !state.eligible { scrubQueue() }
+            if !state.eligible { scrubQueue(withdrawn: !adsConsent) }
             // Təcrid rejimi (bax `Stuck`): sətirlər bir-bir göndərilir.
             var take = limit
             if let known = stuck, known.solo > 0 { take = 1 }
@@ -975,7 +1135,8 @@ final class Core {
                 let code = result.error ?? ""
                 log("batch rejected (\(result.status) \(code)), dropped \(built.sent.count) events")
             case .accepted:
-                break
+                // Server toplunun `AppInstall`-ını klikə bağlayıbsa cavab `install` obyekti daşıyır (PROTOCOL.md 5.6, 10.5).
+                if let body = result.body { handleInstall(body) }
             }
             // Qəbul olundu və ya qəti rədd edildi: təkrar göndərilmir.
             failures = 0
@@ -1064,15 +1225,21 @@ final class Core {
     /// (ünvan dəyərlərindən klik ID-ləri silinir; veb tracker-in `scrubEvents` funksiyası kimi). Əks istiqamət yoxdur:
     /// razılıq sonra yenidən verilsə də bu sətirlər `ads: false` ilə gedir. Növbəyə reklama yararlı sətir düşməyibsə
     /// növbəyə toxunulmur. Cari ekran adı da (sonrakı eventlərə yazılır) klik ID-siz qalır.
-    private func scrubQueue() {
+    /// `withdrawn`: reklam razılığı geri alınıb (yalnız izləmə icazəsi itməyib) — onda `AppInstall`-ın `ads_token`-i də
+    /// silinir; icazə itəndə nişan qalır, klik ID-ləri və identifikatorlar yenə çıxır (PROTOCOL.md 10.3).
+    private func scrubQueue(withdrawn: Bool) {
         if let name = screenName {
             let cleaned = Core.withoutClickIds(name: name, strip: config.stripParams)
             screenName = cleaned.isEmpty ? nil : cleaned
         }
-        if !adRows { return }
+        // İcazə itəndə təmizlənmiş sətirlərdə nişan qala bilər: sonrakı razılıq rəddi onları yenidən keçir.
+        let tokens = withdrawn && tokenRows
+        if !adRows && !tokens { return }
         adRows = false
+        if tokens { tokenRows = false }
         if queue.count == 0 { return }
         let strip = config.stripParams
+        let keepToken = !withdrawn
         var cache: [String: String] = [:]
         queue.update { row in
             var ctx = row.ctx
@@ -1085,7 +1252,7 @@ final class Core {
                 }
                 cache[row.ctx] = ctx
             }
-            let payload = Core.cleanedPayload(row.payload, strip: strip)
+            let payload = Core.cleanedPayload(row.payload, strip: strip, keepToken: keepToken)
             if ctx == row.ctx, payload == row.payload { return nil }
             return (ctx: ctx, payload: payload)
         }
@@ -1119,12 +1286,22 @@ final class Core {
     /// tracker-in `scrubEvents` funksiyası kimi; vebdə ekran adının qarşılığı səhifə başlığıdır): ünvan dəyərlərindən
     /// (`DeepLinkOpen`-in `url`-i, tətbiqin öz verdiyi `link`, `landing`, ünvan şəklində ekran adı …) klik ID-ləri silinir,
     /// UTM və başqa parametrlər qalır. Artıq təmizlənmiş dəyər dəyişmir.
-    private static func withoutClickIds(_ event: [String: Any], strip: Set<String>) -> [String: Any] {
+    /// `keepToken`: reklam razılığı hələ var (toplu yalnız izləmə icazəsinə görə yararsızdır) — `AppInstall`-ın `ads_token`-i
+    /// qalır; razılıq geri alınıbsa (`false`) o da klik ID-ləri kimi silinir (PROTOCOL.md 10.3).
+    private static func withoutClickIds(_ event: [String: Any], strip: Set<String>, keepToken: Bool) -> [String: Any] {
         var out = event
         for field in Core.adFields {
             guard let value = event[field] as? [String: Any] else { continue }
             let input: [String: Any?] = value
-            if let cleaned = Util.cleanObject(input, extra: strip, ads: false) {
+            var cleaned = Util.cleanObject(input, extra: strip, ads: false)
+            // Nişanın adı «token» qaydasına düşür, ona görə razılıq varsa təmizləmədən sonra geri qoyulur. İstifadəçinin
+            // eyni adlı açarı növbəyə heç düşmür (`track` onu təmizləmədə atır): sahə yalnız SDK-nın özündən gələ bilər.
+            if keepToken, field == "props", let token = value[Core.adsTokenProp] as? String {
+                var kept = cleaned ?? [:]
+                kept[Core.adsTokenProp] = token
+                cleaned = kept
+            }
+            if let cleaned = cleaned {
                 out[field] = cleaned
             } else {
                 out[field] = nil
@@ -1151,10 +1328,10 @@ final class Core {
 
     /// Saxlanan (və ya saxlanacaq) eventin mətni üçün eyni təmizləmə. Dəyişiklik yoxdursa (və ya mətn oxunmursa) mətn
     /// olduğu kimi qayıdır.
-    private static func cleanedPayload(_ payload: String, strip: Set<String>) -> String {
+    private static func cleanedPayload(_ payload: String, strip: Set<String>, keepToken: Bool) -> String {
         guard payload.contains("\"props\"") || payload.contains("\"traits\"") || payload.contains("\"screen\""),
               let event = Util.parseObject(payload) else { return payload }
-        let cleaned = Core.withoutClickIds(event, strip: strip)
+        let cleaned = Core.withoutClickIds(event, strip: strip, keepToken: keepToken)
         // `jsonString` açarları sıralayır: eyni məzmun eyni mətni verir.
         guard let before = Util.jsonString(event), let after = Util.jsonString(cleaned) else { return payload }
         return before == after ? payload : after
@@ -1184,7 +1361,7 @@ final class Core {
                 bad.append(row.id)
                 continue
             }
-            events.append(adsOn ? event : Core.withoutClickIds(event, strip: config.stripParams))
+            events.append(adsOn ? event : Core.withoutClickIds(event, strip: config.stripParams, keepToken: adsConsent))
             sent.append(row.id)
         }
         if sent.isEmpty { return Built(json: nil, bad: bad, sent: sent) }

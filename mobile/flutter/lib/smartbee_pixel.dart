@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
@@ -22,6 +24,16 @@ class SmartBeeConsent {
   final bool ads;
 }
 
+/// Receives the deferred deep link of an install that came from a tracking link (spec/PROTOCOL.md, section 10.5).
+///
+/// [deepLink] is the link as configured on the tracking link (`/promo/summer`, an `https://` URL or `myapp://…`);
+/// [method] is how the install was matched to the click: `referrer` (deterministic) or `probabilistic` (a match by IP
+/// address, device and time window, which can be wrong).
+typedef SmartBeeDeferredDeepLinkListener = void Function(String deepLink, String method);
+
+/// A deferred deep link on its way to the listener.
+typedef _DeferredDeepLink = ({String deepLink, String method});
+
 /// The Flutter API of SmartBee Pixel. It holds no logic of its own: every call is forwarded to the native SDK.
 ///
 /// The methods never throw; when the native side is unavailable a call is a no-op.
@@ -42,6 +54,20 @@ class SmartBee {
 
   static bool _missingWarned = false;
   static bool _initCalled = false;
+
+  // The deferred deep link (spec 10.5). The native plugin registers with the native SDK when it is attached and keeps a
+  // link that arrives before Dart listens; the first registration asks for it once, later links come as a method call.
+  static SmartBeeDeferredDeepLinkListener? _deferredDeepLinkListener;
+
+  /// A listener is registered and the native side has been asked for a link that arrived earlier.
+  static bool _deferredDeepLinkWatched = false;
+  static bool _nativeCallsHandled = false;
+
+  /// A link that arrived while no listener was set; the next listener gets it.
+  static _DeferredDeepLink? _bufferedDeferredDeepLink;
+
+  /// The link handed to a listener last; the same link is never handed out twice.
+  static _DeferredDeepLink? _deliveredDeferredDeepLink;
 
   /// Integration mistakes and swallowed errors: reported in debug builds only.
   static void _debug(String message) {
@@ -202,6 +228,71 @@ class SmartBee {
   static Future<void> handleDeepLink(String url) {
     if (url.isEmpty) return Future<void>.value();
     return _invoke<void>('handleDeepLink', {'url': url});
+  }
+
+  /// Registers the listener for the deferred deep link of an install that came from a tracking link
+  /// (spec/PROTOCOL.md, section 10.5).
+  ///
+  /// The native SDK hands the link out at most once per install and deletes it after delivery (not again after a
+  /// restart, [reset] or a consent change). The listener is called when the link arrives or, when it is registered
+  /// after that, right after registration (asynchronously). `null` removes the listener; a link that arrives while no
+  /// listener is set waits for the next one. The SDK does not open the link; if your app opens it, pass the URL to
+  /// [handleDeepLink] like any other link.
+  static void onDeferredDeepLink(SmartBeeDeferredDeepLinkListener? listener) {
+    _deferredDeepLinkListener = listener;
+    if (listener == null) {
+      _deferredDeepLinkWatched = false;
+      return;
+    }
+    final buffered = _bufferedDeferredDeepLink;
+    if (buffered != null) {
+      _bufferedDeferredDeepLink = null;
+      _callDeferredDeepLinkListener(buffered);
+    }
+    if (_deferredDeepLinkWatched) return;
+    _deferredDeepLinkWatched = true;
+    if (!_nativeCallsHandled) {
+      _nativeCallsHandled = true;
+      _channel.setMethodCallHandler(_handleNativeCall);
+    }
+    // The native plugin took the link from the native SDK when it was attached and keeps it until Dart asks; from this
+    // request on it forwards a new link as the `onDeferredDeepLink` method call instead.
+    unawaited(_invoke<Map<Object?, Object?>>('getPendingDeferredDeepLink').then(_deliverDeferredDeepLink));
+  }
+
+  /// Calls from the native plugin.
+  static Future<Object?> _handleNativeCall(MethodCall call) async {
+    if (call.method != 'onDeferredDeepLink') throw MissingPluginException();
+    final arguments = call.arguments;
+    _deliverDeferredDeepLink(arguments is Map<Object?, Object?> ? arguments : null);
+    // `true`: the link is in Dart's hands (delivered, or waiting for a listener). Anything else makes the native side keep it.
+    return true;
+  }
+
+  /// `{deepLink, method}` from the native side: to the listener, or kept for the next one.
+  static void _deliverDeferredDeepLink(Map<Object?, Object?>? value) {
+    final deepLink = value?['deepLink'];
+    final method = value?['method'];
+    if (deepLink is! String || deepLink.isEmpty || method is! String || method.isEmpty) return;
+    final link = (deepLink: deepLink, method: method);
+    // An install has one link. It can reach Dart a second time only around a hot restart (the answer to
+    // getPendingDeferredDeepLink and a forwarded call that the engine had buffered).
+    if (link == _deliveredDeferredDeepLink) return;
+    _callDeferredDeepLinkListener(link);
+  }
+
+  static void _callDeferredDeepLinkListener(_DeferredDeepLink link) {
+    final listener = _deferredDeepLinkListener;
+    if (listener == null) {
+      _bufferedDeferredDeepLink = link;
+      return;
+    }
+    _deliveredDeferredDeepLink = link;
+    try {
+      listener(link.deepLink, link.method);
+    } catch (error) {
+      _debug('onDeferredDeepLink: the listener threw: $error');
+    }
   }
 
   /// The current anonymous id; `null` when the SDK has not finished starting, analytics consent is missing or not

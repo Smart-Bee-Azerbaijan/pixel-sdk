@@ -19,6 +19,9 @@ let version = SmartBee.sdkVersion                             // "1.0.0"
 
 // When the app is opened by a deep link (URL scheme or universal link)
 SmartBee.handleDeepLink(url)
+
+// The deferred deep link of an install that came from a tracking link (once, on the main thread; see below)
+SmartBee.onDeferredDeepLink { url, method in /* open url */ }
 ```
 
 Full API: [../../spec/SDK-API.md](../../spec/SDK-API.md).
@@ -90,6 +93,24 @@ SmartBee.initialize(key: "YOUR_KEY", options: SmartBeeOptions(collectAdvertising
 ```
 
 **Privacy manifest and App Store answers.** In the SDK's `PrivacyInfo.xcprivacy` file, the "Device ID" data type is declared for the analytics and third-party advertising purposes, as used for tracking; the top-level `NSPrivacyTracking` is `false` and `NSPrivacyTrackingDomains` is empty. The SDK's current behavior is as follows: device identifiers and click IDs leave the device only when the ATT permission is `authorized`, meaning data that counts as "tracking" is sent only with permission. If the app obtains the ATT permission and events are forwarded to advertising platforms, declaring tracking in **the app's own** privacy manifest (`NSPrivacyTracking`, and `NSPrivacyTrackingDomains` if needed) and in the "App Privacy" answers in App Store Connect is the app's responsibility.
+
+## Install attribution
+
+SDK 1.2+ ([spec/PROTOCOL.md](../../spec/PROTOCOL.md), section 10). Nothing in this section needs an `Info.plist` entry or a new permission: AdServices asks for none and the SDK shows no prompt. A key without tracking links behaves exactly as before.
+
+- **Apple Search Ads token.** At the first launch (the one that sends `AppInstall`), on iOS 14.3 and later, the SDK asks AdServices for the attribution token (`AAAttribution.attributionToken()`, off the main thread, at most 5 seconds) and sends it as the `AppInstall` property `ads_token` (cut to 1024 characters, not otherwise altered). The token itself carries no campaign data; the server resolves it with Apple's Attribution API. It exists only for advertising attribution, so it follows the user's **ads consent**, not the tracking permission: Apple issues it without ATT and it is not a device identifier. It is read and sent only while ads consent is given, also when the ATT status is not `authorized` (the batch then goes out with `consent.ads: false`, without identifiers and click IDs, but with the token), and a token still waiting in the queue is removed from disk when ads consent is withdrawn before the flush, like the click IDs. On older iOS, in the simulator, on other Apple platforms and when the call fails the property is simply absent. `AdServices` is imported by the SDK only when it is compiled for iOS; the app links nothing by hand.
+- **Deferred deep link.** When the server attributes the install to a click on a tracking link, the response to that batch carries the link's deep link and the attribution method: `referrer` (deterministic) or `probabilistic` (a match by IP address and device within 24 hours, which can be wrong); an `install` object with any other method is ignored. The SDK stores the deep link once per install (at most 8192 characters, cleaned by the URL rules of 6.1 like a `DeepLinkOpen` address) and hands it to the app through `onDeferredDeepLink`: the listener is called once, on the main thread; a listener registered after the response has arrived is called immediately; the value is deleted after delivery and is never delivered twice, not after a restart, `reset()` or a consent change either. Passing `nil` removes the listener; a listener that is replaced or removed while a delivery is already on its way to the main thread is not called, and the link is handed to the new listener instead (or waits again). While the link waits it follows the consent rules: when ads consent (or analytics consent, which erases everything else) is withdrawn the platform click IDs are removed from it on disk (UTM and the rest stay), and when the ATT permission has been revoked by the time it is delivered they are removed before delivery. The SDK does not open the link and does not record a `DeepLinkOpen` for it; if your app opens it, pass it to `handleDeepLink` as for any other link.
+- **First-touch campaign.** The campaign of the click (UTM parameters, the click IDs when the batch is eligible for advertising, and the collector's own `sb_click`) becomes the stored campaign when none is stored yet (an expired one counts as none); a deep link opened later replaces it as usual. Values are cut to 512 characters, unknown members are dropped, and click IDs are added only while the campaign stays under 6 KB. `sb_click` stays when ads consent or the ATT permission is withdrawn, while the platform click IDs (`gclid`, `fbclid`, …) are removed as before.
+
+```swift
+// After initialize, for example in application(_:didFinishLaunchingWithOptions:)
+SmartBee.onDeferredDeepLink { url, method in
+    // url: the link's deep link as configured ("myapp://promo/summer", "/promo/summer", "https://…")
+    // method: "referrer" or "probabilistic"
+    // Called at most once per install, on the main thread.
+    if method == "referrer" { Router.shared.open(url) }
+}
+```
 
 ## Structure
 

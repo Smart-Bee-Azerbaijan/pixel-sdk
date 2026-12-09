@@ -1,3 +1,7 @@
+## Unreleased
+
+- `SmartBee.onDeferredDeepLink(listener)` (spec 10.5): the deferred deep link of an install that came from a tracking link, `listener(deepLink, method)` with `method` `referrer` or `probabilistic`, at most once per install; `null` removes the listener. The native plugins take the link from the native SDK as soon as they are attached and hand it over on the first registration (`getPendingDeferredDeepLink`), later links arrive as the `onDeferredDeepLink` method call.
+
 ## 1.1.0
 
 - Context (spec 5.4): `ctx.network` (type, metered, save_data, vpn, carrier, sim_country), `app.installer` / `distribution` / `debuggable` / `installed_at` / `updated_at` / `notifications`, `os.api`, `device.brand` / `emulator`. No runtime permission is requested; the Android SDK manifest declares the normal `ACCESS_NETWORK_STATE` permission (removable with `tools:node="remove"`).

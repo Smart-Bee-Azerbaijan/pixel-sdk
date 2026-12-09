@@ -9,3 +9,21 @@
     public java.lang.String getId();
     public boolean isLimitAdTrackingEnabled();
 }
+
+# Play install referrer (PROTOCOL.md 10.2) da refleksiya ilə oxunur: kitabxana (installreferrer) tətbiqdə varsa bu siniflər
+# və metodlar adları ilə qalmalıdır; dinləyici interfeysi Proxy ilə qurulur. Kitabxana yoxdursa qaydalar heç nəyə təsir etmir.
+-keep class com.android.installreferrer.api.InstallReferrerClient {
+    public static com.android.installreferrer.api.InstallReferrerClient$Builder newBuilder(android.content.Context);
+    public abstract void startConnection(com.android.installreferrer.api.InstallReferrerStateListener);
+    public abstract void endConnection();
+    public abstract com.android.installreferrer.api.ReferrerDetails getInstallReferrer();
+}
+-keep class com.android.installreferrer.api.InstallReferrerClient$Builder {
+    public com.android.installreferrer.api.InstallReferrerClient build();
+}
+-keep interface com.android.installreferrer.api.InstallReferrerStateListener { *; }
+-keep class com.android.installreferrer.api.ReferrerDetails {
+    public java.lang.String getInstallReferrer();
+    public long getReferrerClickTimestampSeconds();
+    public long getInstallBeginTimestampSeconds();
+}

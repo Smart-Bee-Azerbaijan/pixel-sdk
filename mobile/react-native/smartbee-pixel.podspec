@@ -16,9 +16,10 @@ Pod::Spec.new do |s|
   s.source_files = 'ios/**/*.{swift,m}'
   s.resource_bundles = { 'SmartBeePixelPrivacy' => ['ios/Resources/PrivacyInfo.xcprivacy'] }
   s.pod_target_xcconfig = { 'DEFINES_MODULE' => 'YES' }
-  # For the advertising identifier (IDFA). AppTrackingTransparency exists only since iOS 14: it is weak-linked so
-  # that an app does not crash at launch on iOS 13 because of the missing framework (the code calls it under `#available`).
+  # For the advertising identifier (IDFA). AppTrackingTransparency exists only since iOS 14 and AdServices (the Apple
+  # Search Ads attribution token) only since iOS 14.3: they are weak-linked so that an app does not crash at launch on
+  # iOS 13 because of a missing framework (the code calls them under `#available`).
   s.frameworks = 'AdSupport'
-  s.weak_frameworks = 'AppTrackingTransparency'
+  s.weak_frameworks = 'AppTrackingTransparency', 'AdServices'
   s.dependency 'React-Core'
 end

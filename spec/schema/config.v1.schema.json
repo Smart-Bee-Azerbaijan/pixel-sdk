@@ -31,6 +31,37 @@
         "max_queue": { "type": "integer", "minimum": 1 }
       }
     },
-    "rules": { "type": "array", "items": { "type": "object", "required": ["id"] } }
+    "rules": { "type": "array", "items": { "type": "object", "required": ["id"] } },
+    "skan": {
+      "type": "object",
+      "properties": {
+        "fine": {
+          "type": "array",
+          "maxItems": 64,
+          "items": {
+            "type": "object",
+            "required": ["event", "value"],
+            "properties": {
+              "event": { "$ref": "#/$defs/eventName" },
+              "value": { "type": "integer", "minimum": 0, "maximum": 63 },
+              "count": { "type": "integer", "minimum": 1, "maximum": 100 }
+            }
+          }
+        },
+        "coarse": {
+          "type": "object",
+          "properties": {
+            "low": { "$ref": "#/$defs/eventList" },
+            "medium": { "$ref": "#/$defs/eventList" },
+            "high": { "$ref": "#/$defs/eventList" }
+          }
+        },
+        "lock_after": { "$ref": "#/$defs/eventName" }
+      }
+    }
+  },
+  "$defs": {
+    "eventName": { "type": "string", "pattern": "^[A-Za-z][A-Za-z0-9_]{0,63}$" },
+    "eventList": { "type": "array", "maxItems": 64, "items": { "$ref": "#/$defs/eventName" } }
   }
 }

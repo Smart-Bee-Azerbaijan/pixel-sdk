@@ -9,22 +9,35 @@ import android.util.Log
 import az.smartbee.pixel.SmartBee
 import az.smartbee.pixel.SmartBeeConsent
 import az.smartbee.pixel.SmartBeeOptions
+import com.facebook.react.bridge.Arguments
 import com.facebook.react.bridge.Promise
 import com.facebook.react.bridge.ReactApplicationContext
 import com.facebook.react.bridge.ReactContextBaseJavaModule
 import com.facebook.react.bridge.ReactMethod
 import com.facebook.react.bridge.ReadableMap
 import com.facebook.react.bridge.ReadableType
+import com.facebook.react.bridge.WritableMap
+import com.facebook.react.modules.core.DeviceEventManagerModule
 import java.lang.ref.WeakReference
 import java.security.MessageDigest
 import java.util.WeakHashMap
 
 /** Forwards JavaScript calls to the native SDK. It holds no logic of its own. */
 class SmartBeePixelModule(private val context: ReactApplicationContext) : ReactContextBaseJavaModule(context) {
+    /** JavaScript subscriptions to [EVENT_DEFERRED_DEEP_LINK] on this instance (`NativeEventEmitter` reports them); guarded by [linkLock]. */
+    private var jsLinkListeners = 0
+
     init {
         // A constructor must not throw either: without the observer only the restore check of the launch link is lost.
         try {
             watchActivities(context.applicationContext)
+        } catch (ignored: Throwable) {
+            // Best effort.
+        }
+        // The deferred deep link is taken from the native SDK as soon as the module exists and kept until JavaScript
+        // takes it (see getPendingDeferredDeepLink). Without this only that link is lost.
+        try {
+            watchDeferredDeepLink(this)
         } catch (ignored: Throwable) {
             // Best effort.
         }
@@ -38,15 +51,6 @@ class SmartBeePixelModule(private val context: ReactApplicationContext) : ReactC
             block()
         } catch (t: Throwable) {
             report(method, t)
-        }
-    }
-
-    private fun report(method: String, t: Throwable) {
-        if (!debug) return
-        try {
-            Log.w(TAG, "React Native bridge: $method failed", t)
-        } catch (ignored: Throwable) {
-            // Logging is best effort.
         }
     }
 
@@ -155,13 +159,116 @@ class SmartBeePixelModule(private val context: ReactApplicationContext) : ReactC
         }
     }
 
+    /** `NativeEventEmitter` bookkeeping: JavaScript reports when it subscribes to the event and when it leaves. */
+    @ReactMethod
+    fun addListener(eventName: String?) {
+        if (eventName == EVENT_DEFERRED_DEEP_LINK) synchronized(linkLock) { jsLinkListeners++ }
+    }
+
+    @ReactMethod
+    fun removeListeners(count: Int) {
+        synchronized(linkLock) { jsLinkListeners = maxOf(0, jsLinkListeners - count) }
+    }
+
+    /**
+     * The deferred deep link that the native SDK delivered while no JavaScript listener was subscribed (before the
+     * first `onDeferredDeepLink` call, or before a JavaScript reload): `{ deepLink, method }`, answered once, else null.
+     */
+    @ReactMethod
+    fun getPendingDeferredDeepLink(promise: Promise) {
+        try {
+            val link = synchronized(linkLock) { pendingLink.also { pendingLink = null } }
+            promise.resolve(link?.let { linkMap(it.first, it.second) })
+        } catch (t: Throwable) {
+            report("getPendingDeferredDeepLink", t)
+            try {
+                promise.resolve(null)
+            } catch (ignored: Throwable) {
+                // The promise was already settled.
+            }
+        }
+    }
+
+    /** `true` when the event was handed to React Native's event emitter. */
+    private fun emitDeferredDeepLink(deepLink: String, method: String): Boolean = try {
+        context.getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter::class.java).emit(EVENT_DEFERRED_DEEP_LINK, linkMap(deepLink, method))
+        true
+    } catch (t: Throwable) {
+        report("onDeferredDeepLink", t)
+        false
+    }
+
     companion object {
         const val NAME = "SmartBeePixel"
         private const val TAG = "SmartBee"
 
+        /** The event that carries the deferred deep link to JavaScript as `{ deepLink, method }` (the same name in src/api.js). */
+        const val EVENT_DEFERRED_DEEP_LINK = "SmartBeeDeferredDeepLink"
+
         /** The `debug` option of the last `start` call. */
         @Volatile
         private var debug = false
+
+        private fun report(method: String, t: Throwable) {
+            if (!debug) return
+            try {
+                Log.w(TAG, "React Native bridge: $method failed", t)
+            } catch (ignored: Throwable) {
+                // Logging is best effort.
+            }
+        }
+
+        // The deferred deep link (spec/PROTOCOL.md 10.5), process-wide: the native SDK hands it out once, so the module
+        // keeps it until JavaScript can take it. The event needs a subscribed JavaScript listener on a live React
+        // instance; otherwise (also after a JavaScript reload) the link waits for getPendingDeferredDeepLink.
+        private val linkLock = Any()
+        private var linkWatched = false
+        private var pendingLink: Pair<String, String>? = null
+
+        /** The newest module instance (a JavaScript reload creates a new one). */
+        private var currentModule: WeakReference<SmartBeePixelModule>? = null
+
+        private fun linkMap(deepLink: String, method: String): WritableMap = Arguments.createMap().apply {
+            putString("deepLink", deepLink)
+            putString("method", method)
+        }
+
+        /** Remembers the newest module instance and registers with the SDK once per process. */
+        private fun watchDeferredDeepLink(module: SmartBeePixelModule) {
+            val register = synchronized(linkLock) {
+                currentModule = WeakReference(module)
+                if (linkWatched) {
+                    false
+                } else {
+                    linkWatched = true
+                    true
+                }
+            }
+            // Before SmartBee.init the registration waits in the SDK; the SDK calls back at most once per install, on the main thread.
+            if (register) SmartBee.onDeferredDeepLink { deepLink, method -> deliverDeferredDeepLink(deepLink, method) }
+        }
+
+        /** Sends the event when JavaScript is subscribed; otherwise the link waits for [getPendingDeferredDeepLink]. */
+        private fun deliverDeferredDeepLink(deepLink: String, method: String) {
+            val module: SmartBeePixelModule? = try {
+                synchronized(linkLock) {
+                    val target = currentModule?.get()
+                    if (target != null && target.jsLinkListeners > 0 && target.context.hasActiveReactInstance()) {
+                        target
+                    } else {
+                        pendingLink = Pair(deepLink, method)
+                        null
+                    }
+                }
+            } catch (t: Throwable) {
+                report("onDeferredDeepLink", t)
+                synchronized(linkLock) { pendingLink = Pair(deepLink, method) }
+                return
+            }
+            if (module != null && !module.emitDeferredDeepLink(deepLink, method)) {
+                synchronized(linkLock) { pendingLink = Pair(deepLink, method) }
+            }
+        }
 
         // Process-wide on purpose: a JavaScript reload creates a new module instance, but must not report the launch link again.
         private val lock = Any()

@@ -149,6 +149,22 @@ public fun smartBeeOptions(block: (SmartBeeOptions.Builder.() -> Unit)?): SmartB
 }
 
 /**
+ * Receives the deferred deep link of an install that the server attributed to a tracking-link click (Java-friendly form of
+ * [SmartBee.onDeferredDeepLink]; see `spec/PROTOCOL.md` section 10.5).
+ */
+public fun interface DeferredDeepLinkListener {
+    /**
+     * Called once per install, on the main thread. The SDK does not open the link.
+     *
+     * @param deepLink the link of the tracking link (a path such as `/promo/summer`, an `https://` URL or an app-scheme
+     * link), cleaned by the common URL rules
+     * @param method how the install was matched to the click: `referrer` (deterministic, from the Play install referrer)
+     * or `probabilistic` (IP, device and time window; it can be wrong)
+     */
+    public fun onDeferredDeepLink(deepLink: String, method: String)
+}
+
+/**
  * The public API of SmartBee Pixel.
  *
  * Every method may be called from any thread, returns immediately and never throws; a call from Java with a `null`
@@ -176,6 +192,7 @@ public object SmartBee {
     private const val KIND_RESET = 2
     private const val KIND_LIFECYCLE = 3
     private const val KIND_RESTRICT = 4
+    private const val KIND_LISTENER = 5
 
     /**
      * `init` bitənə qədər gözləyən çağırış. `discard`: çağırış icra olunmadan atılırsa onun qoyduğu qadağaları götürür.
@@ -244,6 +261,13 @@ public object SmartBee {
 
     /** Yalnız testlər üçün (refleksiya ilə dəyişdirilir): saxta reklam ID-si mənbəyi. */
     private var adIdFactory: (Context) -> AdIdLookup? = { PlayAdId(it) }
+
+    /** Yalnız testlər üçün (refleksiya ilə dəyişdirilir): saxta install referrer mənbəyi. */
+    private var referrerFactory: (Context) -> ReferrerLookup? = { PlayReferrer(it) }
+
+    /** Tətbiqin təxirə salınmış dərin keçid dinləyicisi; keçid əsas axına çatanda o andakı dinləyici çağırılır. */
+    @Volatile
+    private var deepLinkListener: DeferredDeepLinkListener? = null
 
     /** Version of this SDK (semantic versioning), as sent in `sdk.version` of every batch. */
     @JvmStatic
@@ -452,6 +476,29 @@ public object SmartBee {
     }
 
     /**
+     * Registers the listener that receives the deferred deep link of a tracking-link install (`spec/PROTOCOL.md` 10.5).
+     * When the first launch's `AppInstall` is matched by the server to a click on a tracking link, the link's deep link is
+     * handed to the app here: `listener(deepLink, method)`, once per install, on the main thread. A listener registered
+     * after the server answered (for example after a restart) is called right away; the value is deleted after delivery
+     * and is never delivered twice, also across restarts and after [reset]. `null` removes the listener. The SDK does not
+     * open the link; `method` is `referrer` (deterministic) or `probabilistic` (a guess by IP, device and time window).
+     * From Java use [setDeferredDeepLinkListener].
+     */
+    @JvmStatic
+    public fun onDeferredDeepLink(listener: ((deepLink: String, method: String) -> Unit)?) {
+        setDeferredDeepLinkListener(listener?.let { call -> DeferredDeepLinkListener { deepLink, method -> call(deepLink, method) } })
+    }
+
+    /** Same as [onDeferredDeepLink] with a [DeferredDeepLinkListener] (Java); `null` removes the listener. */
+    @JvmStatic
+    public fun setDeferredDeepLinkListener(listener: DeferredDeepLinkListener?) {
+        deepLinkListener = listener
+        // Nüvəyə yalnız «dinləyici var / yoxdur» çatır: çağırış əsas axında o andakı dinləyiciyə gedir (bax [dispatchDeepLink]).
+        val sink: ((String, String) -> Unit)? = if (listener == null) null else ::dispatchDeepLink
+        post(KIND_LISTENER) { it.setDeferredDeepLinkListener(sink) }
+    }
+
+    /**
      * The current anonymous id, or `null` when the SDK has not started, analytics consent is missing or not known yet.
      * After [reset] the new id is returned immediately; after consent is withdrawn `null` is returned immediately and
      * the id created by a later grant becomes available asynchronously.
@@ -466,6 +513,19 @@ public object SmartBee {
             block()
         } catch (t: Throwable) {
             Log.w(TAG, "internal error", t)
+        }
+    }
+
+    /**
+     * Əsas axında (nüvə [Env.main] ilə göndərir): keçid o andakı dinləyiciyə verilir. Tətbiq dinləyicini keçid yolda ikən
+     * götürübsə keçid itmir — nüvəyə geri qaytarılır və növbəti dinləyici alır (yenə bir dəfə).
+     */
+    private fun dispatchDeepLink(deepLink: String, method: String) {
+        val listener = deepLinkListener
+        if (listener != null) {
+            listener.onDeferredDeepLink(deepLink, method)
+        } else {
+            post(KIND_LISTENER) { it.restoreDeferredDeepLink(deepLink, method) }
         }
     }
 
@@ -547,7 +607,7 @@ public object SmartBee {
         var database: PixelDatabase? = null
         val created = try {
             database = PixelDatabase(app, tombstone)
-            Core(key, options, SqliteStore(database), SqliteQueue(database), transportFactory(options.debug), AndroidEnv(app, exec, adIdFactory(app)), gate, tombstone)
+            Core(key, options, SqliteStore(database), SqliteQueue(database), transportFactory(options.debug), AndroidEnv(app, exec, adIdFactory(app), referrerFactory(app)), gate, tombstone)
                 .also { it.start() }
         } catch (t: Throwable) {
             Log.w(TAG, "init failed", t)
@@ -766,8 +826,10 @@ public object SmartBee {
         }
         inForeground = true
         manualLink = null
+        deepLinkListener = null
         transportFactory = { HttpTransport(it) }
         adIdFactory = { PlayAdId(it) }
+        referrerFactory = { PlayReferrer(it) }
     }
 
     private class Lifecycle(

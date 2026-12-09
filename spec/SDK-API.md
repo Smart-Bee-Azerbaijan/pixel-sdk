@@ -13,6 +13,8 @@ Status: **1.0 — frozen with SDK 1.0.0**. The same methods, the same names and 
 | `setConsent({ analytics, ads })` | Changes and stores consent. In the mobile SDKs a withdrawal takes effect immediately, in the calling thread (even if the SDK is busy or has not started yet, no request is sent for the withdrawn purpose from then on), it is written to disk in the calling thread so that it survives the death of the process ("Source of consent"), and it is never dropped when called before `init`. Android and iOS also have a variant that takes a consent object: `setConsent(SmartBeeConsent)`. |
 | `reset()` | Sign-out: `user_id` is deleted, a new anonymous ID and session are created. In the mobile SDKs the stored campaign / click IDs, the screen name and the sequence number (`seq`) are deleted too. |
 | `flush()` | Sends the queue immediately. |
+| `onDeferredDeepLink(listener)` | Mobile SDKs 1.2+. Registers the listener that receives the deferred deep link of a tracking-link install ([PROTOCOL.md](PROTOCOL.md) section 10.5): `listener(deepLink: String, method: String)` on Android (Java: `SmartBee.setDeferredDeepLinkListener`), `SmartBee.onDeferredDeepLink { url, method in … }` on iOS, a callback in React Native and Flutter. Called at most once per install, on the main thread; a listener registered after the server answered is called immediately; passing `null` removes it. The SDK does not open the link. |
+| `updateConversionValue(fine, coarse?, lockWindow?)` | SDK 1.2+. Sets the SKAdNetwork conversion value of this install ([PROTOCOL.md](PROTOCOL.md) 11.3). `fine`: integer 0–63 (any other value: the call does nothing, debug log). `coarse`: `"low"`, `"medium"` or `"high"`, optional (any other value counts as absent). `lockWindow`: default `false`; applied on iOS 16.1+ and only together with a coarse value, otherwise ignored. iOS: `SmartBee.updateConversionValue(_ fine: Int, coarse: String? = nil, lockWindow: Bool = false)` calls `SKAdNetwork.updatePostbackConversionValue(_:coarseValue:lockWindow:completionHandler:)` on iOS 16.1+ (`updatePostbackConversionValue(_:completionHandler:)` when `coarse` is absent), `updatePostbackConversionValue(_:completionHandler:)` on 15.4–16.0 and `updateConversionValue(_:)` on 14.0–15.3; it does nothing below iOS 14 and on tvOS, watchOS, visionOS and macOS without Catalyst. The values are passed to the OS as given (no clamping, a lower fine value is not refused). Android (`SmartBee.updateConversionValue(fine: Int, coarse: String? = null, lockWindow: Boolean = false)`, `@JvmStatic`), React Native and Flutter on Android: the method exists and does nothing. The first call (by this method or by the configuration's `skan` schema) registers the app with SKAdNetwork; without `skan` and without a call the app never registers and the device sends no postback for it ([PROTOCOL.md](PROTOCOL.md) 11.3, Registration). The call does not depend on `analytics` or `ads` consent or on the ATT status: it reaches the OS only; nothing is sent to the server, no event is created and the wire format does not change. Runs on the SDK's queue, never blocks the main thread, returns nothing; a call before `init` waits like other calls. The key's configuration may also drive the value from events without an app update (`skan`, [PROTOCOL.md](PROTOCOL.md) 11.3); the method and the schema share the remembered last values, and the schema never goes below them. |
 | `getAnonymousId()` | Returns the current anonymous ID. In the mobile SDKs it returns the new ID right after `reset()` and `null` right after analytics consent is withdrawn; the ID created when consent is given again becomes available asynchronously. |
 | `sdkVersion` | The version of the SDK (`SmartBee.sdkVersion`; in Java `SmartBee.getSdkVersion()`). In React Native and Flutter it is the version of the wrapper package, which is released together with the native cores it contains. Not available on the web. |
 
@@ -73,6 +75,26 @@ SmartBee.track('Purchase', props: {'value': 250, 'currency': 'AZN', 'order_id': 
 In Swift the method is called `initialize` because `init` is a keyword.
 
 iOS has one additional method: `SmartBee.handleDeepLink(_ url: URL)`. On iOS the SDK cannot observe deep links and screen changes without replacing the app's system methods, so the app forwards them.
+
+SKAdNetwork conversion value (SDK 1.2+, [PROTOCOL.md](PROTOCOL.md) 11.3; a no-op on Android):
+
+```swift
+SmartBee.updateConversionValue(20, coarse: "high", lockWindow: true)   // iOS
+```
+
+```kotlin
+SmartBee.updateConversionValue(20, "high", true)   // Android: does nothing, kept for shared code
+```
+
+```ts
+await SmartBee.updateConversionValue(20, 'high', true);   // React Native: resolves at once on Android
+```
+
+```dart
+await SmartBee.updateConversionValue(20, coarse: 'high', lockWindow: true);   // Flutter
+```
+
+To receive the SKAdNetwork postbacks that installing devices send to the app's developer, the iOS app's `Info.plist` sets `NSAdvertisingAttributionReportEndpoint` to `https://cdnsb.net` — the registrable domain (eTLD+1) of the collector's host, not `c.cdnsb.net`: Apple ignores subdomains and the device posts to `https://cdnsb.net/.well-known/skadnetwork/report-attribution/` ([PROTOCOL.md](PROTOCOL.md) 11.1); the SDK has no part in that.
 
 Android also has `SmartBee.handleDeepLink(url: String?)`. The SDK reads the deep link of a newly created Activity itself; this method is for two cases:
 
@@ -148,7 +170,7 @@ In line with the tables in [PROTOCOL.md](PROTOCOL.md) 5.6. The first four points
 | `FormSubmit` | web | When a form is submitted |
 | `OutboundClick` | web | When a link to another domain is clicked |
 | `ContactClick` | web | When a `tel:`, `mailto:` or WhatsApp link is clicked |
-| `AppInstall` | mobile | At the first launch. On Android it is not sent for existing users when the SDK was added to an existing app with an update |
+| `AppInstall` | mobile | At the first launch. On Android it is not sent for existing users when the SDK was added to an existing app with an update. SDK 1.2+: on Android it carries the Play install referrer (`referrer`, `referrer_click_at`, `referrer_install_at`, `referrer_source`, `click_id`) when the Install Referrer library is present; on iOS 14.3+ the Apple Search Ads token (`ads_token`). See [PROTOCOL.md](PROTOCOL.md) section 10 |
 | `AppUpdate` | mobile | At the first launch after the version changes |
 | `AppOpen` | mobile | When the app comes to the foreground (once per return from the background; screen rotation and moving between screens do not count) |
 | `SessionStart` | all | When a new session starts |
@@ -165,3 +187,4 @@ All of them are sent with `origin: auto` and can be turned off remotely with the
 - Consent fails closed: a purpose that is missing or is not a boolean in the consent passed to `init` or `setConsent` is treated as `false`.
 - `ScreenView` is not captured automatically (there is only one native screen); `screen()` is called manually.
 - In a wrapper the native SDK does not read deep links itself; the wrapper forwards them. React Native: automatically through the `Linking` module (iOS and Android), unless `autoEvents` is `false`; `SmartBee.handleDeepLink(url)` is available for other cases. Flutter: the app passes the URL with `SmartBee.handleDeepLink(url)` (iOS and Android).
+- `updateConversionValue(fine, coarse?, lockWindow?)` (SDK 1.2+) returns a promise / future of `void`: on iOS it is forwarded to the native SDK as it is (a non-integer `fine` or an unknown `coarse` string is passed through and judged by the native rules); on Android it resolves at once and does nothing.

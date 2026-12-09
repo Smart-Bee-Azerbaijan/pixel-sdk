@@ -1,0 +1,458 @@
+{
+  "description": "SKAdNetwork postback vectors (PROTOCOL.md 11.1). The five apple-* cases are Apple's documented example postbacks, copied verbatim from the pages named in `source`; every one of them verifies with Apple's P-256 public key below (ECDSA, SHA-256, DER-encoded signature, base64). The derived-* cases are those postbacks altered one field at a time to pin the rules of 11.1: which fields are signed, what an unknown version and a missing field do. `signed_string` is the string Apple signs: the listed fields joined with U+2063, an optional field only when present. `expected` names the columns of skan_postbacks as 11.1 stores them (`stored: false` means answered 200 and not stored). No case needs the network: spec/test/vectors.test.js recomputes and verifies the signatures with Node's crypto.",
+  "public_key_p256_spki_base64": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEWdp8GPcGqmhgzEFj9Z2nSpQVddayaPe4FMzqM9wib1+aHaaIzoHoLN9zW4K8y4SPykE3YVK3sVqW6Af0lfx3gg==",
+  "separator": "⁣",
+  "signed_fields": {
+    "2.0": [
+      "version",
+      "ad-network-id",
+      "campaign-id",
+      "app-id",
+      "transaction-id",
+      "redownload",
+      "source-app-id?"
+    ],
+    "2.1": [
+      "version",
+      "ad-network-id",
+      "campaign-id",
+      "app-id",
+      "transaction-id",
+      "redownload",
+      "source-app-id?"
+    ],
+    "2.2": [
+      "version",
+      "ad-network-id",
+      "campaign-id",
+      "app-id",
+      "transaction-id",
+      "redownload",
+      "source-app-id?",
+      "fidelity-type"
+    ],
+    "3.0": [
+      "version",
+      "ad-network-id",
+      "campaign-id",
+      "app-id",
+      "transaction-id",
+      "redownload",
+      "source-app-id?",
+      "fidelity-type",
+      "did-win"
+    ],
+    "4.0": [
+      "version",
+      "ad-network-id",
+      "source-identifier",
+      "app-id",
+      "transaction-id",
+      "redownload",
+      "source-app-id?",
+      "source-domain?",
+      "fidelity-type",
+      "did-win",
+      "postback-sequence-index"
+    ]
+  },
+  "signed_fields_note": "A trailing ? marks a field that is part of the signed string only when the postback carries it. conversion-value, coarse-conversion-value and country-code are never signed.",
+  "cases": [
+    {
+      "name": "apple-4.0-web-ad-high-tier",
+      "source": "https://developer.apple.com/documentation/storekit/verifying-an-install-validation-postback",
+      "postback": {
+        "version": "4.0",
+        "ad-network-id": "com.example",
+        "source-identifier": "5239",
+        "app-id": 525463029,
+        "transaction-id": "6aafb7a5-0170-41b5-bbe4-fe71dedf1e30",
+        "redownload": false,
+        "source-domain": "example.com",
+        "fidelity-type": 1,
+        "did-win": true,
+        "conversion-value": 63,
+        "postback-sequence-index": 0,
+        "attribution-signature": "MEUCIGRmSMrqedNu6uaHyhVcifs118R5z/AB6cvRaKrRRHWRAiEAv96ne3dKQ5kJpbsfk4eYiePmrZUU6sQmo+7zfP/1Bxo="
+      },
+      "signed_string": "4.0⁣com.example⁣5239⁣525463029⁣6aafb7a5-0170-41b5-bbe4-fe71dedf1e30⁣false⁣example.com⁣1⁣true⁣0",
+      "expected": {
+        "stored": true,
+        "signature_valid": true,
+        "version": "4.0",
+        "ad_network_id": "com.example",
+        "app_id": 525463029,
+        "campaign": "5239",
+        "source_app_id": null,
+        "source_domain": "example.com",
+        "fidelity_type": 1,
+        "redownload": false,
+        "did_win": true,
+        "conversion_value": 63,
+        "coarse_conversion_value": null,
+        "postback_sequence_index": 0,
+        "country_code": null
+      }
+    },
+    {
+      "name": "apple-4.0-web-ad-low-tier",
+      "source": "https://developer.apple.com/documentation/storekit/verifying-an-install-validation-postback",
+      "postback": {
+        "version": "4.0",
+        "ad-network-id": "com.example",
+        "source-identifier": "39",
+        "app-id": 525463029,
+        "transaction-id": "6aafb7a5-0170-41b5-bbe4-fe71dedf1e31",
+        "redownload": false,
+        "source-domain": "example.com",
+        "fidelity-type": 1,
+        "did-win": true,
+        "coarse-conversion-value": "high",
+        "postback-sequence-index": 0,
+        "attribution-signature": "MEUCIQD4rX6eh38qEhuUKHdap345UbmlzA7KEZ1bhWZuYM8MJwIgMnyiiZe6heabDkGwOaKBYrUXQhKtF3P/ERHqkR/XpuA="
+      },
+      "signed_string": "4.0⁣com.example⁣39⁣525463029⁣6aafb7a5-0170-41b5-bbe4-fe71dedf1e31⁣false⁣example.com⁣1⁣true⁣0",
+      "expected": {
+        "stored": true,
+        "signature_valid": true,
+        "version": "4.0",
+        "ad_network_id": "com.example",
+        "app_id": 525463029,
+        "campaign": "39",
+        "source_app_id": null,
+        "source_domain": "example.com",
+        "fidelity_type": 1,
+        "redownload": false,
+        "did_win": true,
+        "conversion_value": null,
+        "coarse_conversion_value": "high",
+        "postback_sequence_index": 0,
+        "country_code": null
+      }
+    },
+    {
+      "name": "apple-3.0-winning",
+      "source": "https://developer.apple.com/documentation/storekit/combining-parameters-for-skadnetwork-3-postbacks",
+      "postback": {
+        "version": "3.0",
+        "ad-network-id": "example123.skadnetwork",
+        "campaign-id": 42,
+        "transaction-id": "6aafb7a5-0170-41b5-bbe4-fe71dedf1e28",
+        "app-id": 525463029,
+        "attribution-signature": "MEYCIQD5eq3AUlamORiGovqFiHWI4RZT/PrM3VEiXUrsC+M51wIhAPMANZA9c07raZJ64gVaXhB9+9yZj/X6DcNxONdccQij",
+        "redownload": true,
+        "source-app-id": 1234567891,
+        "fidelity-type": 1,
+        "conversion-value": 20,
+        "did-win": true
+      },
+      "signed_string": "3.0⁣example123.skadnetwork⁣42⁣525463029⁣6aafb7a5-0170-41b5-bbe4-fe71dedf1e28⁣true⁣1234567891⁣1⁣true",
+      "expected": {
+        "stored": true,
+        "signature_valid": true,
+        "version": "3.0",
+        "ad_network_id": "example123.skadnetwork",
+        "app_id": 525463029,
+        "campaign": "42",
+        "source_app_id": 1234567891,
+        "source_domain": null,
+        "fidelity_type": 1,
+        "redownload": true,
+        "did_win": true,
+        "conversion_value": 20,
+        "coarse_conversion_value": null,
+        "postback_sequence_index": 0,
+        "country_code": null
+      }
+    },
+    {
+      "name": "apple-3.0-nonwinning",
+      "source": "https://developer.apple.com/documentation/storekit/combining-parameters-for-skadnetwork-3-postbacks",
+      "note": "Apple sends nonwinning postbacks to ad networks only; the developer copy is always the winning one. Listed because it is a documented, verifiable postback.",
+      "postback": {
+        "version": "3.0",
+        "ad-network-id": "example123.skadnetwork",
+        "campaign-id": 42,
+        "transaction-id": "f9ac267a-a889-44ce-b5f7-0166d11461f0",
+        "app-id": 525463029,
+        "attribution-signature": "MEUCIQDDetUtkyc/MiQvVJ5I6HIO1E7l598572Wljot2Onzd4wIgVJLzVcyAV+TXksGNoa0DTMXEPgNPeHCmD4fw1ABXX0g=",
+        "redownload": true,
+        "fidelity-type": 1,
+        "did-win": false
+      },
+      "signed_string": "3.0⁣example123.skadnetwork⁣42⁣525463029⁣f9ac267a-a889-44ce-b5f7-0166d11461f0⁣true⁣1⁣false",
+      "expected": {
+        "stored": true,
+        "signature_valid": true,
+        "version": "3.0",
+        "ad_network_id": "example123.skadnetwork",
+        "app_id": 525463029,
+        "campaign": "42",
+        "source_app_id": null,
+        "source_domain": null,
+        "fidelity_type": 1,
+        "redownload": true,
+        "did_win": false,
+        "conversion_value": null,
+        "coarse_conversion_value": null,
+        "postback_sequence_index": 0,
+        "country_code": null
+      }
+    },
+    {
+      "name": "apple-2.2",
+      "source": "https://developer.apple.com/documentation/storekit/combining-parameters-for-previous-skadnetwork-postback-versions",
+      "note": "Same transaction-id as apple-3.0-winning in Apple's documentation: on a server that already holds one of them the other is a duplicate (11.1, dedup).",
+      "postback": {
+        "version": "2.2",
+        "ad-network-id": "com.example",
+        "campaign-id": 42,
+        "transaction-id": "6aafb7a5-0170-41b5-bbe4-fe71dedf1e28",
+        "app-id": 525463029,
+        "attribution-signature": "MEYCIQDTuQ1Z4Tpy9D3aEKbxLl5J5iKiTumcqZikuY/AOD2U7QIhAJAaiAv89AoquHXJffcieEQXdWHpcV8ZgbKN0EwV9/sY",
+        "redownload": true,
+        "source-app-id": 1234567891,
+        "fidelity-type": 1,
+        "conversion-value": 20
+      },
+      "signed_string": "2.2⁣com.example⁣42⁣525463029⁣6aafb7a5-0170-41b5-bbe4-fe71dedf1e28⁣true⁣1234567891⁣1",
+      "expected": {
+        "stored": true,
+        "signature_valid": true,
+        "version": "2.2",
+        "ad_network_id": "com.example",
+        "app_id": 525463029,
+        "campaign": "42",
+        "source_app_id": 1234567891,
+        "source_domain": null,
+        "fidelity_type": 1,
+        "redownload": true,
+        "did_win": null,
+        "conversion_value": 20,
+        "coarse_conversion_value": null,
+        "postback_sequence_index": 0,
+        "country_code": null
+      }
+    },
+    {
+      "name": "derived-4.0-unsigned-conversion-value-changed-still-verifies",
+      "derived_from": "apple-4.0-web-ad-high-tier",
+      "synthetic": true,
+      "note": "conversion-value is not signed: a changed value verifies. As a second copy of a stored verified transaction-id this sets conflict = true on the stored row (11.1).",
+      "postback": {
+        "version": "4.0",
+        "ad-network-id": "com.example",
+        "source-identifier": "5239",
+        "app-id": 525463029,
+        "transaction-id": "6aafb7a5-0170-41b5-bbe4-fe71dedf1e30",
+        "redownload": false,
+        "source-domain": "example.com",
+        "fidelity-type": 1,
+        "did-win": true,
+        "conversion-value": 1,
+        "postback-sequence-index": 0,
+        "attribution-signature": "MEUCIGRmSMrqedNu6uaHyhVcifs118R5z/AB6cvRaKrRRHWRAiEAv96ne3dKQ5kJpbsfk4eYiePmrZUU6sQmo+7zfP/1Bxo="
+      },
+      "signed_string": "4.0⁣com.example⁣5239⁣525463029⁣6aafb7a5-0170-41b5-bbe4-fe71dedf1e30⁣false⁣example.com⁣1⁣true⁣0",
+      "expected": {
+        "stored": true,
+        "signature_valid": true,
+        "conversion_value": 1
+      }
+    },
+    {
+      "name": "derived-4.0-unsigned-country-code-added-still-verifies",
+      "derived_from": "apple-4.0-web-ad-high-tier",
+      "synthetic": true,
+      "note": "country-code is not signed either; stored as country_code.",
+      "postback": {
+        "version": "4.0",
+        "ad-network-id": "com.example",
+        "source-identifier": "5239",
+        "app-id": 525463029,
+        "transaction-id": "6aafb7a5-0170-41b5-bbe4-fe71dedf1e30",
+        "redownload": false,
+        "source-domain": "example.com",
+        "fidelity-type": 1,
+        "did-win": true,
+        "conversion-value": 63,
+        "postback-sequence-index": 0,
+        "attribution-signature": "MEUCIGRmSMrqedNu6uaHyhVcifs118R5z/AB6cvRaKrRRHWRAiEAv96ne3dKQ5kJpbsfk4eYiePmrZUU6sQmo+7zfP/1Bxo=",
+        "country-code": "us"
+      },
+      "signed_string": "4.0⁣com.example⁣5239⁣525463029⁣6aafb7a5-0170-41b5-bbe4-fe71dedf1e30⁣false⁣example.com⁣1⁣true⁣0",
+      "expected": {
+        "stored": true,
+        "signature_valid": true,
+        "country_code": "US"
+      }
+    },
+    {
+      "name": "derived-4.0-signed-did-win-changed-fails",
+      "derived_from": "apple-4.0-web-ad-high-tier",
+      "synthetic": true,
+      "note": "did-win is signed from 3.0: a changed value does not verify; stored with signature_valid = false within the unverified cap.",
+      "postback": {
+        "version": "4.0",
+        "ad-network-id": "com.example",
+        "source-identifier": "5239",
+        "app-id": 525463029,
+        "transaction-id": "6aafb7a5-0170-41b5-bbe4-fe71dedf1e30",
+        "redownload": false,
+        "source-domain": "example.com",
+        "fidelity-type": 1,
+        "did-win": false,
+        "conversion-value": 63,
+        "postback-sequence-index": 0,
+        "attribution-signature": "MEUCIGRmSMrqedNu6uaHyhVcifs118R5z/AB6cvRaKrRRHWRAiEAv96ne3dKQ5kJpbsfk4eYiePmrZUU6sQmo+7zfP/1Bxo="
+      },
+      "signed_string": "4.0⁣com.example⁣5239⁣525463029⁣6aafb7a5-0170-41b5-bbe4-fe71dedf1e30⁣false⁣example.com⁣1⁣false⁣0",
+      "expected": {
+        "stored": true,
+        "signature_valid": false
+      }
+    },
+    {
+      "name": "derived-4.0-signed-app-id-changed-fails",
+      "derived_from": "apple-4.0-web-ad-high-tier",
+      "synthetic": true,
+      "note": "app-id is signed: a postback cannot be re-addressed to another key and stay verified.",
+      "postback": {
+        "version": "4.0",
+        "ad-network-id": "com.example",
+        "source-identifier": "5239",
+        "app-id": 525463030,
+        "transaction-id": "6aafb7a5-0170-41b5-bbe4-fe71dedf1e30",
+        "redownload": false,
+        "source-domain": "example.com",
+        "fidelity-type": 1,
+        "did-win": true,
+        "conversion-value": 63,
+        "postback-sequence-index": 0,
+        "attribution-signature": "MEUCIGRmSMrqedNu6uaHyhVcifs118R5z/AB6cvRaKrRRHWRAiEAv96ne3dKQ5kJpbsfk4eYiePmrZUU6sQmo+7zfP/1Bxo="
+      },
+      "signed_string": "4.0⁣com.example⁣5239⁣525463030⁣6aafb7a5-0170-41b5-bbe4-fe71dedf1e30⁣false⁣example.com⁣1⁣true⁣0",
+      "expected": {
+        "stored": true,
+        "signature_valid": false
+      }
+    },
+    {
+      "name": "derived-4.0-signature-missing",
+      "derived_from": "apple-4.0-web-ad-high-tier",
+      "synthetic": true,
+      "postback": {
+        "version": "4.0",
+        "ad-network-id": "com.example",
+        "source-identifier": "5239",
+        "app-id": 525463029,
+        "transaction-id": "6aafb7a5-0170-41b5-bbe4-fe71dedf1e30",
+        "redownload": false,
+        "source-domain": "example.com",
+        "fidelity-type": 1,
+        "did-win": true,
+        "conversion-value": 63,
+        "postback-sequence-index": 0
+      },
+      "signed_string": "4.0⁣com.example⁣5239⁣525463029⁣6aafb7a5-0170-41b5-bbe4-fe71dedf1e30⁣false⁣example.com⁣1⁣true⁣0",
+      "expected": {
+        "stored": true,
+        "signature_valid": false
+      }
+    },
+    {
+      "name": "derived-4.0-signature-p1363-rejected",
+      "derived_from": "apple-4.0-web-ad-high-tier",
+      "synthetic": true,
+      "note": "The same signature re-encoded as raw r||s (IEEE P1363, 64 bytes) is not what Apple sends and is false.",
+      "postback": {
+        "version": "4.0",
+        "ad-network-id": "com.example",
+        "source-identifier": "5239",
+        "app-id": 525463029,
+        "transaction-id": "6aafb7a5-0170-41b5-bbe4-fe71dedf1e30",
+        "redownload": false,
+        "source-domain": "example.com",
+        "fidelity-type": 1,
+        "did-win": true,
+        "conversion-value": 63,
+        "postback-sequence-index": 0,
+        "attribution-signature": "ZGZIyup5027q5ofKFVyJ+zXXxHnP8AHpy9FoqtFEdZG/3qd7d0pDmQmlux+Th5iJ4+atlRTqxCaj7vN8//UHGg=="
+      },
+      "signed_string": "4.0⁣com.example⁣5239⁣525463029⁣6aafb7a5-0170-41b5-bbe4-fe71dedf1e30⁣false⁣example.com⁣1⁣true⁣0",
+      "expected": {
+        "stored": true,
+        "signature_valid": false
+      }
+    },
+    {
+      "name": "derived-unknown-version-5.0",
+      "derived_from": "apple-4.0-web-ad-high-tier",
+      "synthetic": true,
+      "note": "Unknown version: stored, signature_valid = null, excluded from aggregates, capped as unverified.",
+      "postback": {
+        "version": "5.0",
+        "ad-network-id": "com.example",
+        "source-identifier": "5239",
+        "app-id": 525463029,
+        "transaction-id": "6aafb7a5-0170-41b5-bbe4-fe71dedf1e30",
+        "redownload": false,
+        "source-domain": "example.com",
+        "fidelity-type": 1,
+        "did-win": true,
+        "conversion-value": 63,
+        "postback-sequence-index": 0,
+        "attribution-signature": "MEUCIGRmSMrqedNu6uaHyhVcifs118R5z/AB6cvRaKrRRHWRAiEAv96ne3dKQ5kJpbsfk4eYiePmrZUU6sQmo+7zfP/1Bxo="
+      },
+      "signed_string": null,
+      "expected": {
+        "stored": true,
+        "signature_valid": null
+      }
+    },
+    {
+      "name": "derived-version-1.0-not-stored",
+      "derived_from": "apple-2.2",
+      "synthetic": true,
+      "note": "Version 1.0 is answered 200 and not stored (11.1).",
+      "postback": {
+        "version": "1.0",
+        "ad-network-id": "com.example",
+        "campaign-id": 42,
+        "transaction-id": "6aafb7a5-0170-41b5-bbe4-fe71dedf1e28",
+        "app-id": 525463029,
+        "attribution-signature": "MEYCIQDTuQ1Z4Tpy9D3aEKbxLl5J5iKiTumcqZikuY/AOD2U7QIhAJAaiAv89AoquHXJffcieEQXdWHpcV8ZgbKN0EwV9/sY",
+        "redownload": true,
+        "source-app-id": 1234567891,
+        "fidelity-type": 1,
+        "conversion-value": 20
+      },
+      "signed_string": null,
+      "expected": {
+        "stored": false
+      }
+    },
+    {
+      "name": "derived-missing-transaction-id-not-stored",
+      "derived_from": "apple-4.0-web-ad-high-tier",
+      "synthetic": true,
+      "postback": {
+        "version": "4.0",
+        "ad-network-id": "com.example",
+        "source-identifier": "5239",
+        "app-id": 525463029,
+        "redownload": false,
+        "source-domain": "example.com",
+        "fidelity-type": 1,
+        "did-win": true,
+        "conversion-value": 63,
+        "postback-sequence-index": 0,
+        "attribution-signature": "MEUCIGRmSMrqedNu6uaHyhVcifs118R5z/AB6cvRaKrRRHWRAiEAv96ne3dKQ5kJpbsfk4eYiePmrZUU6sQmo+7zfP/1Bxo="
+      },
+      "signed_string": null,
+      "expected": {
+        "stored": false
+      }
+    }
+  ]
+}

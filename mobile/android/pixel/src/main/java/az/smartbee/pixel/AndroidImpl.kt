@@ -3,6 +3,7 @@ package az.smartbee.pixel
 import android.app.ActivityManager
 import android.app.NotificationManager
 import android.content.pm.ApplicationInfo
+import android.content.pm.PackageManager
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.telephony.TelephonyManager
@@ -15,6 +16,8 @@ import android.database.DefaultDatabaseErrorHandler
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.Process
 import android.os.StrictMode
 import android.util.Log
@@ -24,13 +27,16 @@ import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
+import java.lang.reflect.Proxy
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.Locale
 import java.util.TimeZone
 import java.util.UUID
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.zip.GZIPOutputStream
 
 /**
@@ -323,6 +329,9 @@ internal class HttpTransport(private val debug: Boolean) : Transport {
         /** Rədd cavabının gövdəsindən oxunan ən böyük hissə (`{"ok":false,"error":"…"}` üçün artıqlaması ilə bəsdir). */
         const val MAX_ERROR_BYTES = 4096
 
+        /** Qəbul cavabının gövdəsindən oxunan ən böyük hissə (`install` obyekti üçün, PROTOCOL.md 10.5). */
+        const val MAX_RESPONSE_BYTES = 64 * 1024
+
         /** Axını ən çox `limit` bayta qədər oxuyur; limit aşılarsa null (böyük cavab yaddaşa yığılmır). */
         fun readLimited(input: InputStream, limit: Int): String? {
             val out = ByteArrayOutputStream()
@@ -347,6 +356,16 @@ internal class HttpTransport(private val debug: Boolean) : Transport {
      * Rədd cavabının (2xx olmayan) gövdəsi, məhdud ölçüdə: `error` kodunu oxumaq üçün (PROTOCOL.md 5.6).
      * Gövdə yoxdursa, böyükdürsə və ya oxunmursa null.
      */
+    /**
+     * Qəbul cavabının (2xx) gövdəsi, məhdud ölçüdə: `install` obyektini oxumaq üçün (PROTOCOL.md 10.5). Oxunmursa və ya
+     * böyükdürsə null — toplu onsuz da qəbul olunub.
+     */
+    private fun okBody(conn: HttpURLConnection): String? = try {
+        conn.inputStream?.use { readLimited(it, MAX_RESPONSE_BYTES) }?.takeIf { it.isNotEmpty() }
+    } catch (e: Exception) {
+        null
+    }
+
     private fun errorBody(conn: HttpURLConnection): String? = try {
         conn.errorStream?.use { readLimited(it, MAX_ERROR_BYTES) }
     } catch (e: Exception) {
@@ -395,7 +414,7 @@ internal class HttpTransport(private val debug: Boolean) : Transport {
             conn.setRequestProperty("Content-Encoding", "gzip")
             conn.outputStream.use { it.write(bytes) }
             val status = conn.responseCode
-            val body = if (status in 200..299) null else errorBody(conn)
+            val body = if (status in 200..299) okBody(conn) else errorBody(conn)
             HttpResult(status, body, retryAfterSec = conn.getHeaderField("Retry-After")?.trim()?.toLongOrNull())
         } catch (e: Exception) {
             HttpResult(-1)
@@ -450,17 +469,103 @@ internal class PlayAdId(private val context: Context) : AdIdLookup {
 }
 
 /**
+ * Play install referrer (PROTOCOL.md 10.2). Kitabxana (`com.android.installreferrer:installreferrer`) asılılıq kimi əlavə
+ * olunmayıb: tətbiqdə varsa refleksiya ilə çağırılır, yoxdursa referrer sadəcə yoxdur. Kitabxananın cavabı geri çağırışla
+ * (əsas axında) gəlir; [read] onu ən çox [timeoutMs] gözləyir və bağlantını hər halda bağlayır. Bloklayır, ona görə
+ * yalnız [AndroidEnv.offload] axınında işlədilir; xətalar çağırana (nüvəyə) ötürülür və orada udulur.
+ *
+ * @param timeoutMs geri çağırışın ən çox gözlənilən müddəti (testlər qısaldır)
+ */
+internal class PlayReferrer(private val context: Context, private val timeoutMs: Long = Core.REFERRER_WAIT_MS) : ReferrerLookup {
+    override fun read(): ReferrerInfo? {
+        val clientClass = try {
+            Class.forName("com.android.installreferrer.api.InstallReferrerClient")
+        } catch (t: Throwable) {
+            return null
+        }
+        val listenerClass = Class.forName("com.android.installreferrer.api.InstallReferrerStateListener")
+        val builder = clientClass.getMethod("newBuilder", Context::class.java).invoke(null, context) ?: return null
+        val client = builder.javaClass.getMethod("build").invoke(builder) ?: return null
+        val finished = CountDownLatch(1)
+        val code = AtomicInteger(-1)
+        // InstallReferrerStateListener interfeysi: onInstallReferrerSetupFinished(int), onInstallReferrerServiceDisconnected().
+        val listener = Proxy.newProxyInstance(listenerClass.classLoader, arrayOf(listenerClass)) { proxy, method, args ->
+            when (method.name) {
+                "onInstallReferrerSetupFinished" -> {
+                    code.set((args?.getOrNull(0) as? Int) ?: -1)
+                    finished.countDown()
+                    null
+                }
+                "hashCode" -> System.identityHashCode(proxy)
+                "equals" -> proxy === args?.getOrNull(0)
+                "toString" -> "SmartBeeInstallReferrerListener"
+                // onInstallReferrerServiceDisconnected (bir dəfəlik oxumadır, yenidən qoşulmaq lazım deyil) və kitabxananın
+                // gələcək versiyalarının naməlum metodları: primitiv qaytaran metoda null qaytarmaq olmaz (NPE).
+                else -> when (method.returnType) {
+                    java.lang.Boolean.TYPE -> false
+                    java.lang.Character.TYPE -> '\u0000'
+                    java.lang.Byte.TYPE -> 0.toByte()
+                    java.lang.Short.TYPE -> 0.toShort()
+                    java.lang.Integer.TYPE -> 0
+                    java.lang.Long.TYPE -> 0L
+                    java.lang.Float.TYPE -> 0f
+                    java.lang.Double.TYPE -> 0.0
+                    else -> null
+                }
+            }
+        }
+        try {
+            clientClass.getMethod("startConnection", listenerClass).invoke(client, listener)
+            if (!finished.await(timeoutMs, TimeUnit.MILLISECONDS)) return null
+            // 0 = InstallReferrerClient.InstallReferrerResponse.OK; qalanı (xidmət yoxdur, dəstəklənmir) — referrer yoxdur.
+            if (code.get() != 0) return null
+            val details = clientClass.getMethod("getInstallReferrer").invoke(client) ?: return null
+            val referrer = details.javaClass.getMethod("getInstallReferrer").invoke(details) as? String
+            val clickAt = details.javaClass.getMethod("getReferrerClickTimestampSeconds").invoke(details) as? Long ?: 0L
+            val installAt = details.javaClass.getMethod("getInstallBeginTimestampSeconds").invoke(details) as? Long ?: 0L
+            return ReferrerInfo(referrer, clickAt, installAt)
+        } finally {
+            try {
+                clientClass.getMethod("endConnection").invoke(client)
+            } catch (t: Throwable) {
+                // Bağlantı onsuz da yoxdur.
+            }
+        }
+    }
+}
+
+/**
  * @param executor nüvənin axını; verilibsə bloklayan işlər ([offload]) ayrıca qısaömürlü axında gedir
  * @param adIds reklam ID-sinin mənbəyi
+ * @param referrers Play install referrer-in mənbəyi
  */
 internal class AndroidEnv(
     private val context: Context,
     private val executor: ScheduledExecutorService? = null,
     private val adIds: AdIdLookup? = null,
+    private val referrers: ReferrerLookup? = null,
 ) : Env {
     private val static: String by lazy { buildStatic().toString() }
+    private val mainHandler: Handler by lazy { Handler(Looper.getMainLooper()) }
 
     override fun adIdLookup(): AdIdLookup? = adIds
+
+    override fun referrerLookup(): ReferrerLookup? = referrers
+
+    /** Tətbiqin dinləyicisi əsas axında çağırılır; onun xətası SDK-nı və tətbiqi yıxmır (loqa yazılır). */
+    override fun main(work: () -> Unit) {
+        try {
+            mainHandler.post {
+                try {
+                    work()
+                } catch (t: Throwable) {
+                    Log.w("SmartBee", "listener failed", t)
+                }
+            }
+        } catch (t: Throwable) {
+            Log.w("SmartBee", "internal error", t)
+        }
+    }
 
     override fun offload(work: () -> Unit, done: () -> Unit) {
         val core = executor
@@ -535,6 +640,13 @@ internal class AndroidEnv(
      */
     private fun networkContext(): JSONObject {
         val net = JSONObject()
+        // Tətbiq ACCESS_NETWORK_STATE-i çıxarıbsa heç nə göndərilmir — operator adı və SIM ölkəsi də yox (sənəddəki vəd).
+        val granted = try {
+            context.checkCallingOrSelfPermission(android.Manifest.permission.ACCESS_NETWORK_STATE) == PackageManager.PERMISSION_GRANTED
+        } catch (e: Exception) {
+            false
+        }
+        if (!granted) return net
         try {
             val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
             if (cm != null) {
@@ -576,7 +688,8 @@ internal class AndroidEnv(
         }
         try {
             val tm = context.getSystemService(Context.TELEPHONY_SERVICE) as? TelephonyManager
-            tm?.networkOperatorName?.takeIf { it.isNotBlank() }?.let { net.put("carrier", it) }
+            // SIM-in öz operatoru (qeydiyyatdakı şəbəkə yox): roaming-də olduğu ölkə sızmasın.
+            tm?.simOperatorName?.takeIf { it.isNotBlank() }?.let { net.put("carrier", it) }
             tm?.simCountryIso?.takeIf { it.isNotBlank() }?.let { net.put("sim_country", it.lowercase(Locale.ROOT)) }
         } catch (e: Exception) {
             // Telefoniya yoxdur (planşet, TV).
@@ -631,8 +744,10 @@ internal class AndroidEnv(
             @Suppress("DEPRECATION")
             val code = if (Build.VERSION.SDK_INT >= 28) info.longVersionCode else info.versionCode.toLong()
             app.put("build", code.toString())
-            app.put("installed_at", Util.iso(info.firstInstallTime))
-            app.put("updated_at", Util.iso(info.lastUpdateTime))
+            // Yalnız tarix (gün dəqiqliyi): millisaniyəli quraşdırma vaxtı hər cihazda fərqli olduğundan razılıqdan
+            // asılı olmayan identifikator kimi işlənə bilərdi (audit 2026-12-09). Kohort analizi üçün gün kifayətdir.
+            app.put("installed_at", Util.iso(info.firstInstallTime).substring(0, 10))
+            app.put("updated_at", Util.iso(info.lastUpdateTime).substring(0, 10))
         } catch (e: Exception) {
             // Versiya oxunmasa da paket adı göndərilir.
         }

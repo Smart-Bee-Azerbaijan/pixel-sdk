@@ -89,6 +89,21 @@ internal class Core(
     private var adIdStartedAt = 0L
     private var adIdWake = false
 
+    /**
+     * Play install referrer-in bu prosesdəki oxunuşu (PROTOCOL.md 10.2): `referrerPending` — oxuma davam edir;
+     * `referrerDone` — nəticə gəlib və ya [REFERRER_WAIT_MS] həddi dolub (AppInstall daha gözləmir); `referrerInfo` —
+     * oxunan dəyər (yalnız yaddaşda: xam referrer klik ID-ləri daşıyır, diskə yalnız təmizlənmiş kampaniya yazılır).
+     */
+    private var referrerPending = false
+    private var referrerDone = false
+    private var referrerInfo: ReferrerInfo? = null
+
+    /** AppInstall referrer-i gözləyir: oxuma bitəndə və ya hədd dolanda [lifecycleVersionEvents] yenidən çağırılır. */
+    private var installWaiting = false
+
+    /** Tətbiqin təxirə salınmış dərin keçid dinləyicisi ([SmartBee.onDeferredDeepLink]); nüvənin axınında dəyişdirilir. */
+    private var deepLinkListener: ((String, String) -> Unit)? = null
+
     /** Razılıq yoxdursa və ya hələ məlum deyilsə null. */
     val anonymousId: String? get() = if (started && analytics && !undecided) anonId else null
 
@@ -226,6 +241,8 @@ internal class Core(
 
     /** Analitika razılığı yoxdur: növbə, gözləyən eventlər və bütün identifikatorlar silinir. */
     private fun forget() {
+        // Reklam razılığı da itib ([adsOff] bu yolda çağırılmır): gözləyən dərin keçid klik ID-lərsiz qalmalıdır.
+        scrubDeepLink()
         held.clear()
         store = disk
         undecided = false
@@ -235,7 +252,10 @@ internal class Core(
         dropAdId()
     }
 
-    /** Növbəni və bütün identifikatorları diskdən silir. */
+    /**
+     * Növbəni və bütün identifikatorları diskdən silir. Quraşdırma cavabının açarlarına ([K_INSTALL_METHOD], [K_DEEP_LINK])
+     * toxunulmur (iOS ilə eyni qayda): onlar identifikator deyil, serverin bu quraşdırma haqqında bir dəfəlik cavabıdır.
+     */
     private fun erase() {
         clearQueue()
         for (k in listOf(K_ANON, K_USER, K_SESSION, K_SEQ, K_CAMPAIGN, K_CAMPAIGN_AT, K_LAST_LINK)) disk.remove(k)
@@ -254,7 +274,10 @@ internal class Core(
             return
         }
         val adsOn = ads && !gate.adsDenied
-        if (!adsOn) scrubCampaign()
+        if (!adsOn) {
+            scrubCampaign()
+            scrubDeepLink()
+        }
         (store as? PendingStore)?.commit()
         store = disk
         if (held.isNotEmpty()) {
@@ -283,21 +306,38 @@ internal class Core(
         lifecycleVersionEvents()
     }
 
-    /** İlk quraşdırmada AppInstall, versiya dəyişəndən sonrakı ilk açılışda AppUpdate. */
+    /**
+     * İlk quraşdırmada AppInstall, versiya dəyişəndən sonrakı ilk açılışda AppUpdate.
+     *
+     * AppInstall Play install referrer-ini gözləyir (PROTOCOL.md 10.2): oxuma bitənə və ya [REFERRER_WAIT_MS] həddinə
+     * qədər. Versiya yalnız event yazılanda qeyd olunur: proses gözləmə ərzində ölsə AppInstall növbəti açılışda yenidən
+     * qiymətləndirilir (itmir).
+     */
     private fun lifecycleVersionEvents() {
         if (!started || !analytics || dormant()) return
         val app = env.deviceContext().optJSONObject("app") ?: return
         val current = app.optString("version") + "|" + app.optString("build")
         val previous = store.get(K_APP_VERSION)
         if (previous == current) return
-        store.put(K_APP_VERSION, current)
-        if (!autoEvents || !config.auto("lifecycle")) return
+        val auto = autoEvents && config.auto("lifecycle")
         if (previous == null) {
             // SDK mövcud tətbiqə yeniləmə ilə əlavə olunubsa köhnə istifadəçi yeni quraşdırma sayılmır.
-            if (env.firstInstall()) track("AppInstall", null, null, ORIGIN_AUTO)
-        } else {
-            track("AppUpdate", mapOf("previous_version" to previous.substringBefore('|'), "previous_build" to previous.substringAfter('|')), null, ORIGIN_AUTO)
+            val install = auto && env.firstInstall()
+            if (install && !referrerSettled()) {
+                installWaiting = true
+                readReferrer()
+                return
+            }
+            store.put(K_APP_VERSION, current)
+            if (install) {
+                // Referrer-in kampaniyası eventdən əvvəl saxlanır ki, AppInstall-ın öz konteksti onu daşısın.
+                referrerFirstTouch()
+                track("AppInstall", null, null, ORIGIN_AUTO, system = installProps())
+            }
+            return
         }
+        store.put(K_APP_VERSION, current)
+        if (auto) track("AppUpdate", mapOf("previous_version" to previous.substringBefore('|'), "previous_build" to previous.substringAfter('|')), null, ORIGIN_AUTO)
     }
 
     // ---- Açıq əməliyyatlar --------------------------------------------------------------------
@@ -306,7 +346,11 @@ internal class Core(
      * `at`: eventin vaxtı (Unix, ms). [SmartBee] onu çağırış anında qeyd edir ki, işçi axın yavaş göndərişlə məşğul
      * olanda event gec vaxtla damğalanmasın (iOS ilə eyni qayda). Verilməyibsə indiki vaxt götürülür.
      */
-    fun track(name: String?, props: Map<String, Any?>?, eventId: String?, origin: String = ORIGIN_CODE, at: Long? = null) {
+    /**
+     * `system`: SDK-nın öz xüsusiyyətləri (AppInstall-ın referrer sahələri): istifadəçi xüsusiyyətləri təmizləndikdən SONRA
+     * əlavə olunur — açar təmizləyicisi onları ata bilmir və eyni adlı istifadəçi xüsusiyyəti onları əvəz edə bilmir.
+     */
+    fun track(name: String?, props: Map<String, Any?>?, eventId: String?, origin: String = ORIGIN_CODE, at: Long? = null, system: Map<String, String>? = null) {
         if (!started || !analytics || dormant()) return
         if (name == null || !Util.NAME_RE.matches(name)) {
             log("invalid event name: $name")
@@ -319,7 +363,12 @@ internal class Core(
             if (Util.ID_RE.matches(eventId)) event.put("id", eventId) else log("invalid eventId, a generated id is used instead")
         }
         // Mətn dəyəri ünvandırsa ünvan kimi təmizlənir: konfiqin `strip_params` siyahısı və reklam razılığı ilə.
-        Util.cleanObject(sized(props), ::log, config.stripParams, ads && !gate.adsDenied)?.let { event.put("props", it) }
+        var out = Util.cleanObject(sized(props), ::log, config.stripParams, ads && !gate.adsDenied)
+        if (!system.isNullOrEmpty()) {
+            if (out == null) out = JSONObject()
+            for ((key, value) in system) out.put(key, value)
+        }
+        if (out != null && out.length() > 0) event.put("props", out)
         enqueue(event)
     }
 
@@ -614,6 +663,7 @@ internal class Core(
      */
     private fun adsOff() {
         scrubCampaign()
+        scrubDeepLink()
         scrubQueue()
         // Cari ekran adı sonrakı eventlərə də yazılır: o da klik ID-siz qalmalıdır.
         screenName = screenName?.let { withoutClickIdsName(it) }?.takeIf { it.isNotEmpty() }
@@ -806,6 +856,7 @@ internal class Core(
             nextAttemptAt = 0
             holdUntil = 0
             queue.remove(built.sent)
+            if (result.ok) installResponse(result.body)
             if (stuck != null) {
                 // Təcrid olunmuş toplunun növbəti sətri; hamısı bitibsə adi göndərişə qayıdılır.
                 stuck = if (stuck.solo > 1) Stuck("", 0, now, stuck.solo - 1) else null
@@ -937,6 +988,19 @@ internal class Core(
      */
     private fun withoutClickIds(event: JSONObject): Boolean {
         var changed = false
+        // Sistem AppInstall-ının `referrer` sahəsi query sətridir: klik ID-ləri açıq şəkildə query qaydaları ilə silinir (utm
+        // və `sb_click` qalır); boş qalırsa sahə atılır. Qalan referrer sahələri reklam identifikatoru deyil, toxunulmur.
+        // Tətbiqin öz `referrer` xüsusiyyəti (başqa eventlərdə) yalnız ümumi qaydalarla (aşağıda) təmizlənir.
+        val props = event.optJSONObject("props")
+        val referrer = if (event.optString("name") == "AppInstall" && props?.has("referrer_source") == true) props.opt("referrer") as? String else null
+        if (props != null && referrer != null) {
+            val cleaned = Util.cleanReferrer(referrer, config.stripParams, ads = false)
+            if (cleaned != referrer) {
+                if (cleaned.isEmpty()) props.remove("referrer") else props.put("referrer", cleaned)
+                if (props.length() == 0) event.remove("props")
+                changed = true
+            }
+        }
         for (field in AD_FIELDS) {
             val value = event.optJSONObject(field) ?: continue
             val cleaned = Util.clean(value, 4, {}, config.stripParams, false) as? JSONObject ?: continue
@@ -1061,6 +1125,266 @@ internal class Core(
         if (ctx.optJSONObject("consent")?.optBoolean("ads", false) != true) return
         val ids = ctx.optJSONObject("ids") ?: JSONObject().also { ctx.put("ids", it) }
         ids.put("gaid", id)
+    }
+
+    // ---- Quraşdırma atribusiyası (PROTOCOL.md 10) ---------------------------------------------
+
+    /**
+     * AppInstall referrer-i daha gözləməməlidirsə true: oxuma bitib (və ya həddi keçib), bu quraşdırmada artıq oxunub
+     * ([K_REFERRER_READ]: əvvəlki prosesdə oxunub, nəticə yalnız o prosesin yaddaşında idi) və ya mənbə yoxdur
+     * (kitabxana tətbiqdə yoxdur).
+     */
+    private fun referrerSettled(): Boolean = referrerDone || store.get(K_REFERRER_READ) != null || env.referrerLookup() == null
+
+    /**
+     * Referrer-i nüvənin axınından kənarda oxuyur ([Env.offload]); AppInstall ən çox [REFERRER_WAIT_MS] gözləyir.
+     * Hər xəta (kitabxana yoxdur, Play cavab vermir) udulur: AppInstall referrer-siz gedir.
+     */
+    private fun readReferrer() {
+        if (referrerPending) return
+        val lookup = env.referrerLookup()
+        if (lookup == null) {
+            referrerDone = true
+            continueInstall()
+            return
+        }
+        referrerPending = true
+        val found = AtomicReference<ReferrerInfo?>()
+        try {
+            env.later(REFERRER_WAIT_MS) { referrerTimeout() }
+            env.offload(
+                { found.set(try { lookup.read() } catch (t: Throwable) { null }) },
+                { onReferrer(found.get()) },
+            )
+        } catch (t: Throwable) {
+            onReferrer(null)
+        }
+    }
+
+    /** Gözləyən AppInstall indi qiymətləndirilir (referrer gəlib və ya hədd dolub). */
+    private fun continueInstall() {
+        if (!installWaiting) return
+        installWaiting = false
+        lifecycleVersionEvents()
+    }
+
+    /**
+     * Oxuma bitdi (nəticə null ola bilər). Bir quraşdırmada bir dəfə oxunur: nişan yazılır. Referrer-in UTM və klik ID-ləri
+     * ilk toxunuş kampaniyası olur. Hədd artıq dolubsa AppInstall referrer-siz gedib: gec nəticə yalnız kampaniya üçündür.
+     */
+    private fun onReferrer(info: ReferrerInfo?) {
+        if (!referrerPending) return
+        referrerPending = false
+        referrerInfo = info
+        // Analitika razılığı yoxdursa və ya SDK söndürülübsə (açar naməlumdur) nişan yazılmır: AppInstall yazıla bilmədiyi
+        // halda nişan tək qalmasın (növbəti açılışda yenidən oxunar).
+        if (analytics && !dormant()) store.put(K_REFERRER_READ, "1")
+        val raw = info?.referrer?.takeIf { it.isNotEmpty() }
+        log(if (raw == null) "install referrer: none" else "install referrer: " + Util.cleanReferrer(raw, config.stripParams, ads && !gate.adsDenied))
+        if (referrerDone) {
+            // Hədd artıq dolub: AppInstall referrer-siz gedib (və ya hələ göndərilə bilmir), nəticə kampaniyaya düşür.
+            referrerFirstTouch()
+            return
+        }
+        referrerDone = true
+        continueInstall()
+    }
+
+    /**
+     * Oxunmuş referrer-in UTM və klik ID-ləri ilk toxunuş kampaniyası olur (bax [firstTouch]). Play-in üzvi quraşdırma üçün
+     * verdiyi `utm_source=google-play&utm_medium=organic` kampaniya deyil (PROTOCOL.md 10.2): `sb_click` və reklam klik ID-si
+     * olmayan, `utm_medium` dəyəri `organic` olan referrer saxlanmır — serverin `install.campaign` cavabını 90 gün kölgədə
+     * qoyardı. AppInstall-ın `referrer` xüsusiyyəti yenə olduğu kimi gedir.
+     */
+    private fun referrerFirstTouch() {
+        val raw = referrerInfo?.referrer?.takeIf { it.isNotEmpty() } ?: return
+        if (organicReferrer(raw)) return
+        firstTouch(referrerCampaign(raw))
+    }
+
+    /** Play-in üzvi işarəsi (§10.2): `utm_source=google-play&utm_medium=organic`, `sb_click` və reklam klik ID-si yoxdur (razılıqdan asılı olmayaraq xam sətrə baxılır). Başqa mənbənin `organic` mediumu adi kampaniyadır. */
+    private fun organicReferrer(raw: String): Boolean {
+        if (Util.referrerClickId(raw) != null) return false
+        val all = Util.campaignOf("?" + Util.cut(raw, Util.MAX_URL_LENGTH), withClickIds = true, extraStrip = config.stripParams) ?: return false
+        if (Util.CLICK_IDS.any { all.has(it) }) return false
+        return all.optString("utm_source").equals("google-play", ignoreCase = true) &&
+            all.optString("utm_medium").equals("organic", ignoreCase = true)
+    }
+
+    /** [REFERRER_WAIT_MS] doldu, cavab yoxdur: AppInstall referrer-siz göndərilir; gec gələn nəticə yalnız kampaniyaya düşür. */
+    private fun referrerTimeout() {
+        if (!referrerPending || referrerDone) return
+        referrerDone = true
+        log("install referrer did not arrive within ${REFERRER_WAIT_MS / 1000} s, AppInstall is sent without it")
+        continueInstall()
+    }
+
+    /** Unix saniyəsini ISO 8601 vaxtına çevirir; API-nin «məlum deyil» dəyəri (0) və ağlasığmaz dəyərlər üçün null. */
+    private fun secondsIso(seconds: Long): String? = if (seconds in 1..MAX_UNIX_SECONDS) Util.iso(seconds * 1000) else null
+
+    /**
+     * AppInstall-ın referrer xüsusiyyətləri (PROTOCOL.md 10.2): `referrer` (query qaydaları ilə təmizlənmiş, 1024-ə qədər),
+     * `referrer_click_at` / `referrer_install_at` (API 0 deyirsə yoxdur), `referrer_source: "play"` və referrer `sb_click`
+     * daşıyırsa `click_id`. Referrer yoxdursa (kitabxana yoxdur, Play heç nə vermir, xəta) heç biri yoxdur. Sistem
+     * xüsusiyyətləridir: [track] onları istifadəçi xüsusiyyətlərinin təmizləyicisindən keçirmir.
+     */
+    private fun installProps(): Map<String, String>? {
+        val info = referrerInfo ?: return null
+        val raw = info.referrer?.takeIf { it.isNotEmpty() } ?: return null
+        val props = LinkedHashMap<String, String>()
+        Util.cleanReferrer(raw, config.stripParams, ads && !gate.adsDenied).takeIf { it.isNotEmpty() }?.let { props["referrer"] = it }
+        secondsIso(info.clickAtSec)?.let { props["referrer_click_at"] = it }
+        secondsIso(info.installAtSec)?.let { props["referrer_install_at"] = it }
+        props["referrer_source"] = "play"
+        Util.referrerClickId(raw)?.let { props["click_id"] = it }
+        return props
+    }
+
+    /**
+     * Referrer-dən kampaniya: UTM və (reklam razılığı ilə) klik ID-ləri dərin keçiddəki kimi ([Util.campaignOf]), üstəlik
+     * `sb_click` — kollektorun öz klik ID-si, reklam razılığından asılı deyil və [scrubCampaign] onu silmir.
+     */
+    private fun referrerCampaign(raw: String): JSONObject? {
+        val found = Util.campaignOf("?" + Util.cut(raw, Util.MAX_URL_LENGTH), withClickIds = ads && !gate.adsDenied, extraStrip = config.stripParams) ?: JSONObject()
+        Util.referrerClickId(raw)?.let { found.put(Util.SB_CLICK, it) }
+        return if (found.length() == 0) null else found
+    }
+
+    /**
+     * Serverin `install.campaign` obyekti (PROTOCOL.md 10.5; iOS ilə eyni qayda): yalnız tanınan adlar — UTM həmişə, reklam
+     * platformalarının klik ID-ləri yalnız reklam razılığı ilə — dəyərlər saxlanmış kampaniya kimi təmizlənir; `sb_click`
+     * kampaniyanın özündən, yoxdursa `install.click_id`-dən götürülür (event ID şablonu ilə yoxlanır).
+     */
+    private fun responseCampaign(given: JSONObject?, clickId: String?): JSONObject? {
+        val adsOn = ads && !gate.adsDenied
+        val out = JSONObject()
+        // Serverin dəyərləri üzərində iş məhduddur: ünvan həddindən uzun dəyər təmizlənmədən atılır; əvvəl utm və
+        // `sb_click`, sonra klik ID-ləri — kampaniya [MAX_RESPONSE_CAMPAIGN_BYTES]-ı aşacaqsa qalan klik ID-ləri əlavə olunmur.
+        fun value(name: String): String? {
+            val value = given?.opt(name) as? String ?: return null
+            if (value.isEmpty() || value.length > Util.MAX_URL_LENGTH) return null
+            return Util.campaignValue(value, config.stripParams, adsOn, Util.CAMPAIGN.contains(name)).takeIf { it.isNotEmpty() }
+        }
+        for (name in Util.CAMPAIGN) value(name)?.let { out.put(name, it) }
+        val sbClick = (given?.opt(Util.SB_CLICK) as? String)?.takeIf { Util.ID_RE.matches(it) } ?: clickId?.takeIf { Util.ID_RE.matches(it) }
+        sbClick?.let { out.put(Util.SB_CLICK, it) }
+        if (adsOn) {
+            for (name in Util.CLICK_IDS) {
+                val cleaned = value(name) ?: continue
+                out.put(name, cleaned)
+                if (Util.utf8Size(out.toString()) > MAX_RESPONSE_CAMPAIGN_BYTES) {
+                    out.remove(name)
+                    break
+                }
+            }
+        }
+        return if (out.length() == 0) null else out
+    }
+
+    /**
+     * Reklam razılığı yoxdur: çatdırılmağı gözləyən təxirə salınmış dərin keçid klik ID-lərsiz yenidən təmizlənir (dərin
+     * keçidin ünvanı kimi, bax [Util.stripClickIds]); boş qalırsa silinir. `method` nişanına toxunulmur.
+     */
+    private fun scrubDeepLink() {
+        val saved = disk.get(K_DEEP_LINK) ?: return
+        try {
+            val link = JSONObject(saved)
+            val url = link.optString("url")
+            val cleaned = Util.stripClickIds(url, config.stripParams)
+            if (cleaned == url) return
+            if (cleaned.isEmpty()) disk.remove(K_DEEP_LINK) else disk.put(K_DEEP_LINK, link.put("url", cleaned).toString())
+        } catch (e: Exception) {
+            disk.remove(K_DEEP_LINK)
+        }
+    }
+
+    /**
+     * İlk toxunuş (PROTOCOL.md 10.2, 10.5): qüvvədə olan kampaniya yoxdursa `found` saxlanır; varsa toxunulmur (sonra açılan
+     * dərin keçid onu həmişəki kimi əvəz edir — son toxunuş). Analitika razılığı yoxdursa heç nə yazılmır.
+     */
+    private fun firstTouch(found: JSONObject?) {
+        if (found == null || found.length() == 0 || !analytics) return
+        if (campaign() != null) return
+        store.put(K_CAMPAIGN, found.toString())
+        store.put(K_CAMPAIGN_AT, env.now().toString())
+    }
+
+    /**
+     * Qəbul olunmuş toplunun cavabı (PROTOCOL.md 5.6, 10.5; iOS ilə eyni qayda): server AppInstall-ı izləmə linkinin klikinə
+     * bağlayıbsa cavabda `install` obyekti var. `method`-u (boş olmayan mətn, 32 simvola qədər) olmayan obyekt bütövlükdə
+     * nəzərə alınmır. Bir quraşdırmada bir dəfə işlənir: `method` [K_INSTALL_METHOD] açarında saxlanır (nişan), `campaign`
+     * ilk toxunuş kimi saxlanır, `deep_link` (mətn, 8192-yə qədər, URL qaydaları ilə təmizlənmiş) çatdırılana qədər
+     * [K_DEEP_LINK] açarında gözləyir; yararsız `deep_link` yalnız keçidi ləğv edir, `method` və `campaign` yenə saxlanır.
+     * Bu iki açar razılıqdan asılı identifikator deyil: birbaşa diskə yazılır, `reset` və razılıq silmələri onlara toxunmur.
+     */
+    private fun installResponse(body: String?) {
+        if (body.isNullOrEmpty() || body.length > MAX_RESPONSE_CHARS || body.indexOf("\"install\"") < 0) return
+        // Throwable: iç-içə bombası (`[[[[…`) StackOverflowError verə bilər; göndəriş dövrü öz qeydlərini bitirməlidir.
+        val install = try {
+            JSONObject(body).optJSONObject("install")
+        } catch (t: Throwable) {
+            null
+        } ?: return
+        val method = (install.opt("method") as? String)?.takeIf { METHODS.contains(it) }
+        if (method == null) {
+            log("install response without a known method, ignored")
+            return
+        }
+        if (disk.get(K_INSTALL_METHOD) != null) return
+        disk.put(K_INSTALL_METHOD, method)
+        log("install attributed by the server ($method)")
+        firstTouch(responseCampaign(install.optJSONObject("campaign"), install.opt("click_id") as? String))
+        val raw = install.opt("deep_link") as? String
+        if (raw.isNullOrEmpty()) return
+        if (raw.length > Util.MAX_URL_LENGTH) {
+            log("deferred deep link is longer than ${Util.MAX_URL_LENGTH} characters, ignored")
+            return
+        }
+        val url = Util.cleanUrl(raw, config.stripParams, ads && !gate.adsDenied)
+        if (url.isEmpty()) return
+        disk.put(K_DEEP_LINK, JSONObject().put("url", url).put("method", method).toString())
+        deliverDeepLink()
+    }
+
+    /**
+     * Tətbiqin dinləyicisi ([SmartBee.onDeferredDeepLink]); `null` dinləyicini götürür. Gözləyən keçid varsa dərhal çatdırılır
+     * (dinləyici cavabdan sonra qoyulubsa da).
+     */
+    fun setDeferredDeepLinkListener(listener: ((String, String) -> Unit)?) {
+        deepLinkListener = listener
+        if (listener != null) deliverDeepLink()
+    }
+
+    /**
+     * Gözləyən keçid dinləyiciyə əsas axında ([Env.main]), bir dəfə verilir: dəyər çağırışdan əvvəl silinir, ona görə proses
+     * ölsə də, `reset` çağırılsa da ikinci dəfə çatdırılmır.
+     */
+    private fun deliverDeepLink() {
+        val listener = deepLinkListener ?: return
+        val saved = disk.get(K_DEEP_LINK) ?: return
+        disk.remove(K_DEEP_LINK)
+        val link = try {
+            JSONObject(saved)
+        } catch (e: Exception) {
+            return
+        }
+        var url = link.optString("url")
+        val method = link.optString("method")
+        // İkinci müdafiə xətti: reklam razılığı bu arada (çağıran axında) geri alınıbsa keçid klik ID-lərsiz verilir.
+        if (!(ads && !gate.adsDenied)) url = Util.stripClickIds(url, config.stripParams)
+        if (url.isEmpty() || !METHODS.contains(method)) return
+        env.main { listener(url, method) }
+    }
+
+    /**
+     * Keçid əsas axına çatanda tətbiq dinləyicini artıq götürmüşdü ([SmartBee]): dəyər geri qaytarılır ki, növbəti dinləyici
+     * alsın. Yalnız bu quraşdırmanın cavabı işlənibsə və gözləyən başqa keçid yoxdursa.
+     */
+    fun restoreDeferredDeepLink(url: String, method: String) {
+        if (!started || disk.get(K_INSTALL_METHOD) == null || disk.get(K_DEEP_LINK) != null) return
+        if (url.isEmpty() || !METHODS.contains(method)) return
+        disk.put(K_DEEP_LINK, JSONObject().put("url", url).put("method", method).toString())
+        deliverDeepLink()
     }
 
     // ---- Konfiq -------------------------------------------------------------------------------
@@ -1192,6 +1516,21 @@ internal class Core(
         /** Prosesin ilk göndərişi ilk GAID oxunuşunu ən çox bu qədər gözləyir. */
         const val AD_ID_WAIT_MS = 2_500L
 
+        /** AppInstall Play install referrer-ini ən çox bu qədər gözləyir (PROTOCOL.md 10.2). */
+        const val REFERRER_WAIT_MS = 5_000L
+
+        /** Qəbul cavabının gövdəsinin işlənən ən böyük uzunluğu (`install` obyekti, PROTOCOL.md 10.5). */
+        const val MAX_RESPONSE_CHARS = 64 * 1024
+
+        /** Unix saniyəsi ilə ən uzaq ağlabatan vaxt (9999-12-31T23:59:59Z): bundan böyük dəyər pozulmuş sayılır. */
+        const val MAX_UNIX_SECONDS = 253_402_300_799L
+
+        /** Serverin tanınan `install.method` dəyərləri (PROTOCOL.md 10.5); başqa dəyərli obyekt nəzərə alınmır (iOS ilə eyni). */
+        val METHODS = setOf("referrer", "probabilistic")
+
+        /** Serverin `install.campaign` obyektindən saxlanan kampaniyanın ən böyük ölçüsü (bayt): klik ID-ləri bundan sonra əlavə olunmur. */
+        const val MAX_RESPONSE_CAMPAIGN_BYTES = 6_000
+
         const val K_ANON = "anon_id"
         const val K_USER = "user_id"
         const val K_SESSION = "session"
@@ -1209,6 +1548,15 @@ internal class Core(
 
         /** Növbədə reklam razılığı ilə (`consent.ads: true`) yazılmış sətir ola bilər. */
         const val K_ADS_ROWS = "ads_rows"
+
+        /** Play install referrer bu quraşdırmada oxunub (bir dəfə oxunur, PROTOCOL.md 10.2). */
+        const val K_REFERRER_READ = "referrer_read"
+
+        /** Serverin `install` cavabı işlənib: uyğunlaşdırma üsulu (bir quraşdırmada bir dəfə, PROTOCOL.md 10.5; iOS ilə eyni açar). */
+        const val K_INSTALL_METHOD = "install_method"
+
+        /** Çatdırılmağı gözləyən təxirə salınmış dərin keçid: `{"url":…,"method":…}`; çatdırılanda silinir (iOS ilə eyni açar). */
+        const val K_DEEP_LINK = "install_link"
 
         /** Tanınan kodu olmayan `4xx` ilə ardıcıl rədd olunan toplunun vəziyyəti (bax [Stuck]). */
         const val K_STUCK = "stuck"

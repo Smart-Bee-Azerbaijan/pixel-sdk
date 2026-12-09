@@ -40,6 +40,7 @@ SmartBee.reset();
 | `reset()` · `flush()` | |
 | `handleDeepLink(url)` | |
 | `getAnonymousId(): Promise<string \| null>` | |
+| `onDeferredDeepLink(listener \| null)` | `listener(deepLink, method)`, `method`: `'referrer'` or `'probabilistic'`; see [Install attribution](#install-attribution). |
 | `sdkVersion` · `VERSION` (named export) | The package version; the native cores inside it are released together with it. |
 
 - **Initialise in one place**, once, as early as possible. `init` resolves to `true` when the wrapper accepted the call and handed it to the native SDK (native module present, key well-formed) and to `false` otherwise; it never rejects. `true` is not a statement about the native SDK itself: for example, in a process of a multi-process Android app that is not the main process the call is accepted but the SDK stays disabled there. A repeated `init` does not restart the SDK or change the key: it is passed on to the native SDK, which applies only its more restrictive options (purposes set to `false` in `consent`, `collectAdvertisingId: false`), and a warning is logged.
@@ -71,6 +72,22 @@ Collected and sent only while advertising consent (`consent.ads`) is given; when
 
 ```xml
 <uses-permission android:name="com.google.android.gms.permission.AD_ID" tools:node="remove" />
+```
+
+## Install attribution
+
+SDK 1.2+ ([spec/PROTOCOL.md](../../spec/PROTOCOL.md), section 10). A tracking link (`https://c.cdnsb.net/l/{slug}`, created in the admin panel) records the click and sends the visitor to the store. At the first launch the native SDK sends what the store hands over (Android: the Play install referrer, read only when the app adds `implementation 'com.android.installreferrer:installreferrer:2.2'` to `android/app/build.gradle`; iOS: the Apple Search Ads attribution token, nothing to add), the server links the install to the click and answers with the deep link the click carried. Nothing here is required for ordinary event collection; what exactly is sent is described in the READMEs of the [Android](../android/README.md#install-attribution) and [iOS](../ios/README.md#install-attribution) SDKs.
+
+- **`onDeferredDeepLink(listener)`** registers the listener that receives that link: `listener(deepLink, method)`, where `deepLink` is the link as configured on the tracking link (`/promo/summer`, an `https://` URL or `myapp://promo/summer`) and `method` is `'referrer'` (deterministic) or `'probabilistic'` (a match by IP address and device within 24 hours, which can be wrong). The native SDK hands the link out at most once per install and deletes it after delivery; it is not delivered again after a restart, `reset()` or a consent change. The listener is called on the JavaScript thread when the link arrives or, when it is registered after that, right after registration (asynchronously). `null` removes the listener; a link that arrives while no listener is set waits for the next one. The SDK does not open the link: navigate yourself, and pass the URL to `handleDeepLink` if you want a `DeepLinkOpen` event for it.
+- **How the wrapper hands it over.** The native bridge registers with the native SDK when the native module is created (at the latest on `init`, before the native SDK starts) and keeps the link until JavaScript takes it. The wrapper owns that registration: do not call the native `SmartBee.onDeferredDeepLink` from your own Kotlin or Swift code, the two would overwrite each other. On the first `onDeferredDeepLink(fn)` the JavaScript side subscribes to the bridge's `SmartBeeDeferredDeepLink` event and asks the bridge once for a link that arrived earlier (`getPendingDeferredDeepLink`); a link that arrives later comes as the event. `onDeferredDeepLink(null)` removes the subscription, and the next registration goes through the same two steps; so does a JavaScript reload, so a link that arrived while no JavaScript listener was subscribed is not lost. The link is held in the bridge's memory while it waits: if the process is killed before any `onDeferredDeepLink(fn)` call, it is gone (the native SDK has already deleted it). In development, a link that arrives in the very moment a JavaScript reload is tearing the old runtime down can be lost the same way.
+
+```ts
+SmartBee.onDeferredDeepLink((deepLink, method) => {
+  // deepLink: '/promo/summer', 'https://shop.az/promo/summer' or 'myapp://promo/summer'
+  // method: 'referrer' (deterministic) or 'probabilistic' (a guess)
+  if (method === 'referrer') navigation.navigate(routeFor(deepLink));
+});
+SmartBee.onDeferredDeepLink(null);   // removes the listener
 ```
 
 ## Supported versions

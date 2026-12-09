@@ -1,6 +1,8 @@
 package az.smartbee.pixel.flutter
 
 import android.content.Context
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import az.smartbee.pixel.SmartBee
 import az.smartbee.pixel.SmartBeeConsent
@@ -20,11 +22,23 @@ class SmartBeePixelPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
 
     override fun onAttachedToEngine(binding: FlutterPlugin.FlutterPluginBinding) {
         context = binding.applicationContext
-        channel = MethodChannel(binding.binaryMessenger, "az.smartbee/pixel").also { it.setMethodCallHandler(this) }
+        channel = MethodChannel(binding.binaryMessenger, "az.smartbee/pixel").also {
+            it.setMethodCallHandler(this)
+            // The deferred deep link is taken from the native SDK as soon as the plugin exists and kept until Dart takes
+            // it (see "getPendingDeferredDeepLink" below). A failure here must not break the plugin: only that link is lost.
+            try {
+                watchDeferredDeepLink(it)
+            } catch (ignored: Throwable) {
+                // Best effort.
+            }
+        }
     }
 
     override fun onDetachedFromEngine(binding: FlutterPlugin.FlutterPluginBinding) {
-        channel?.setMethodCallHandler(null)
+        channel?.let {
+            it.setMethodCallHandler(null)
+            forgetChannel(it)
+        }
         channel = null
         context = null
     }
@@ -102,6 +116,16 @@ class SmartBeePixelPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                     result.success(null)
                 }
                 "getAnonymousId" -> result.success(SmartBee.getAnonymousId())
+                // The deferred deep link that arrived while Dart was not listening (before the first
+                // `onDeferredDeepLink` call, or before a hot restart): `{deepLink, method}`, answered once, else null.
+                // From this call on a new link is forwarded to Dart as a method call (see [deliverDeferredDeepLink]).
+                "getPendingDeferredDeepLink" -> {
+                    val link = synchronized(linkLock) {
+                        dartListening = true
+                        pendingLink.also { pendingLink = null }
+                    }
+                    result.success(link?.let { linkMap(it.first, it.second) })
+                }
                 else -> result.notImplemented()
             }
         } catch (t: Throwable) {
@@ -117,6 +141,89 @@ class SmartBeePixelPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                 result.success(if (call.method == "start") false else null)
             } catch (ignored: Throwable) {
                 // The result was already sent.
+            }
+        }
+    }
+
+    private companion object {
+        /** The Dart-side method that receives the deferred deep link as `{deepLink, method}` (see lib/smartbee_pixel.dart). */
+        private const val DEFERRED_DEEP_LINK_METHOD = "onDeferredDeepLink"
+
+        // The deferred deep link (spec/PROTOCOL.md 10.5), process-wide: the native SDK hands it out once, so the plugin
+        // keeps it until Dart can take it. Dart announces itself with `getPendingDeferredDeepLink`; from then on a link
+        // is forwarded as a method call, and waits again when Dart does not answer `true` (after a hot restart, say).
+        private val linkLock = Any()
+        private var linkWatched = false
+        private var pendingLink: Pair<String, String>? = null
+        private var dartListening = false
+
+        /** The channel of the engine attached last; the forwarded call goes there. */
+        private var linkChannel: MethodChannel? = null
+        private val mainHandler = Handler(Looper.getMainLooper())
+
+        private fun linkMap(deepLink: String, method: String): Map<String, String> = mapOf("deepLink" to deepLink, "method" to method)
+
+        /** Remembers the channel and registers with the SDK once per process. */
+        private fun watchDeferredDeepLink(channel: MethodChannel) {
+            val register = synchronized(linkLock) {
+                linkChannel = channel
+                dartListening = false
+                if (linkWatched) {
+                    false
+                } else {
+                    linkWatched = true
+                    true
+                }
+            }
+            // Before SmartBee.init the registration waits in the SDK; the SDK calls back at most once per install, on the main thread.
+            if (register) SmartBee.onDeferredDeepLink { deepLink, method -> deliverDeferredDeepLink(deepLink, method) }
+        }
+
+        private fun forgetChannel(channel: MethodChannel) {
+            synchronized(linkLock) {
+                if (linkChannel === channel) {
+                    linkChannel = null
+                    dartListening = false
+                }
+            }
+        }
+
+        /**
+         * Forwards the link to Dart once Dart has asked for a pending one; otherwise, and when Dart does not answer
+         * `true`, the link waits for the next `getPendingDeferredDeepLink`. Runs on the main thread (platform channels need it).
+         */
+        private fun deliverDeferredDeepLink(deepLink: String, method: String) {
+            if (Looper.myLooper() != Looper.getMainLooper()) {
+                mainHandler.post { deliverDeferredDeepLink(deepLink, method) }
+                return
+            }
+            val channel: MethodChannel? = synchronized(linkLock) { if (dartListening) linkChannel else null }
+            if (channel == null) {
+                synchronized(linkLock) { pendingLink = Pair(deepLink, method) }
+                return
+            }
+            fun keep() {
+                synchronized(linkLock) {
+                    pendingLink = Pair(deepLink, method)
+                    dartListening = false
+                }
+            }
+            try {
+                channel.invokeMethod(DEFERRED_DEEP_LINK_METHOD, linkMap(deepLink, method), object : MethodChannel.Result {
+                    override fun success(result: Any?) {
+                        if (result != true) keep()
+                    }
+
+                    override fun error(errorCode: String, errorMessage: String?, errorDetails: Any?) {
+                        keep()
+                    }
+
+                    override fun notImplemented() {
+                        keep()
+                    }
+                })
+            } catch (t: Throwable) {
+                keep()
             }
         }
     }

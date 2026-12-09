@@ -17,6 +17,11 @@ import AdSupport
 import AppTrackingTransparency
 #endif
 #endif
+// Apple Search Ads atribusiya nişanı (spec 10.3) yalnız iOS-da (Mac Catalyst daxil) oxunur: macOS-da (testlər) modul
+// olsa da işlədilmir, tvOS / watchOS-da yoxdur.
+#if canImport(AdServices) && os(iOS)
+import AdServices
+#endif
 
 /// SDK-nın fayllarının yeri: tətbiqin Application Support qovluğunda ayrıca qovluq.
 /// Qovluq ehtiyat nüsxədən (iCloud / kompüter) çıxarılır ki, anonim ID başqa cihaza bərpa olunub
@@ -728,6 +733,24 @@ final class AppleEnv: Env {
         #endif
     }
 
+    /// Apple Search Ads atribusiya nişanı (PROTOCOL.md 10.3): iOS 14.3+-da AdServices-dən, icazəsiz və ATT-siz. Çağırış
+    /// bir az çəkə bilər və simulyatorda / xəta halında atır, ona görə başqa axında işlədilir və ən çox 5 saniyə gözlənilir
+    /// (Android-dəki install referrer həddi kimi); alınmasa nil. SDK növbəsindən çağırılır (əsas axından kənarda).
+    /// macOS, tvOS və watchOS-da həmişə nil.
+    func attributionToken() -> String? {
+        #if canImport(AdServices) && os(iOS)
+        guard #available(iOS 14.3, *) else { return nil }
+        let box = TokenBox()
+        DispatchQueue.global(qos: .utility).async {
+            let token = try? AAAttribution.attributionToken()
+            box.set(token)
+        }
+        return box.wait(seconds: 5)
+        #else
+        return nil
+        #endif
+    }
+
     /// Dəyişməyən tətbiq və cihaz məlumatı; istənilən axında oxuna bilər.
     static func captureBase() -> [String: Any] {
         var ctx: [String: Any] = [:]
@@ -855,7 +878,9 @@ extension AppleEnv {
     /// (tətbiq paketi yoxdur) UNUserNotificationCenter çökür, ona görə orada oxunmur.
     static func notificationsEnabled() -> Bool? {
         #if canImport(UserNotifications) && !os(macOS)
-        if Bundle.main.bundleIdentifier != nil {
+        // Yalnız tətbiq və genişlənmə paketlərində: xctest runner-də (bundle ID var, tətbiq yoxdur) mərkəz çökür.
+        let kind = Bundle.main.bundleURL.pathExtension
+        if kind == "app" || kind == "appex" {
             UNUserNotificationCenter.current().getNotificationSettings { settings in
                 let enabled = settings.authorizationStatus != .denied && settings.authorizationStatus != .notDetermined
                 notificationsLock.lock()
@@ -912,5 +937,28 @@ final class NetworkWatch {
         lock.lock()
         defer { lock.unlock() }
         return current
+    }
+}
+
+/// Başqa axında alınan dəyəri məhdud müddət gözləmək üçün (bax `AppleEnv.attributionToken`): vaxt bitəndən sonra gələn
+/// dəyər sadəcə nəzərə alınmır, yarış yoxdur.
+final class TokenBox {
+    private let lock = NSLock()
+    private let done = DispatchSemaphore(value: 0)
+    private var value: String?
+
+    func set(_ value: String?) {
+        lock.lock()
+        self.value = value
+        lock.unlock()
+        done.signal()
+    }
+
+    /// Dəyər gələnə qədər, ən çox `seconds` saniyə gözləyir; vaxt bitsə nil.
+    func wait(seconds: Int) -> String? {
+        if done.wait(timeout: .now() + .seconds(seconds)) == .timedOut { return nil }
+        lock.lock()
+        defer { lock.unlock() }
+        return value
     }
 }

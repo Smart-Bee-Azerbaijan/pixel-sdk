@@ -5,7 +5,7 @@ import { existsSync, readFileSync } from 'node:fs';
 
 // The package is CommonJS (that is what Metro, Jest and CommonJS TypeScript consumers load); it is required as such.
 const require = createRequire(import.meta.url);
-const { createSmartBee } = require('../src/api.js');
+const { createSmartBee, DEFERRED_DEEP_LINK_EVENT } = require('../src/api.js');
 
 const root = new URL('../', import.meta.url);
 const read = (path) => readFileSync(new URL(path, root), 'utf8');
@@ -36,6 +36,41 @@ function fakeLinking(initial) {
     getInitialURL: async () => initial,
     addEventListener(type, handler) { listeners.push([type, handler]); return { remove() {} }; },
   };
+}
+
+/** The bridge keeps one deferred deep link (`native.pendingLink`) and answers it once. */
+function withLink(native, pending = null) {
+  native.pendingLink = pending;
+  native.getPendingDeferredDeepLink = async () => {
+    native.calls.push(['getPendingDeferredDeepLink']);
+    const link = native.pendingLink;
+    native.pendingLink = null;
+    return link;
+  };
+  return native;
+}
+
+/** A stand-in for `new NativeEventEmitter(NativeModules.SmartBeePixel)`. */
+function fakeEmitter(log) {
+  const emitter = {
+    listeners: [],
+    removed: 0,
+    addListener(type, handler) {
+      if (log) log.push(['addListener', type]);
+      const entry = [type, handler];
+      emitter.listeners.push(entry);
+      return {
+        remove() {
+          emitter.removed++;
+          emitter.listeners = emitter.listeners.filter((e) => e !== entry);
+        },
+      };
+    },
+    emit(type, body) {
+      for (const [t, handler] of [...emitter.listeners]) if (t === type) handler(body);
+    },
+  };
+  return emitter;
 }
 
 test('init forwards the options to the native module, adds the wrapper version and resolves to true', async () => {
@@ -347,7 +382,9 @@ test('the package entry is CommonJS, exposes default / named exports and reads V
   const linking = fakeLinking(null);
   const native = withLinks(fakeNative());
   Module._load = function load(request, ...rest) {
-    if (request === 'react-native') return { Linking: linking, NativeModules: { SmartBeePixel: native }, Platform: { OS: 'android' } };
+    if (request === 'react-native') {
+      return { Linking: linking, NativeEventEmitter: class { addListener() { return { remove() {} }; } }, NativeModules: { SmartBeePixel: native }, Platform: { OS: 'android' } };
+    }
     return original.call(this, request, ...rest);
   };
   let entry;
@@ -360,7 +397,7 @@ test('the package entry is CommonJS, exposes default / named exports and reads V
   assert.equal(entry.default, entry.SmartBee);
   assert.equal(entry.VERSION, pkg.version);
   assert.equal(entry.SmartBee.sdkVersion, pkg.version);
-  for (const method of ['init', 'track', 'identify', 'screen', 'setConsent', 'reset', 'flush', 'handleDeepLink', 'getAnonymousId']) {
+  for (const method of ['init', 'track', 'identify', 'screen', 'setConsent', 'reset', 'flush', 'handleDeepLink', 'getAnonymousId', 'onDeferredDeepLink']) {
     assert.equal(typeof entry.SmartBee[method], 'function', method);
   }
   // The version marker that mobile/release.mjs rewrites must match package.json.
@@ -402,11 +439,11 @@ test('the native files are in the package and the Swift bridge matches its Objec
     // "start:(NSString *)key options:(NSDictionary *)options" -> "start:options:"
     .map((line) => line.slice(prefix.length, line.lastIndexOf(')')).replace(/\([^)]*\)\s*\w+/g, '').replace(/\s+/g, ''))
     .sort();
-  assert.equal(objcSelectors.length, 10);
+  assert.equal(objcSelectors.length, 11);
   assert.deepEqual(objcSelectors, swiftSelectors);
   // Every native method the JavaScript side calls exists in both bridges.
   const kotlin = read('android/src/main/java/az/smartbee/pixel/reactnative/SmartBeePixelModule.kt');
-  for (const method of ['start', 'track', 'identify', 'screen', 'setConsent', 'reset', 'flush', 'handleDeepLink', 'handleInitialLink', 'getAnonymousId']) {
+  for (const method of ['start', 'track', 'identify', 'screen', 'setConsent', 'reset', 'flush', 'handleDeepLink', 'handleInitialLink', 'getAnonymousId', 'getPendingDeferredDeepLink']) {
     assert.match(kotlin, new RegExp('@ReactMethod\\s+fun ' + method + '\\('), 'Kotlin: ' + method);
     assert.ok(objcSelectors.some((selector) => selector === method || selector.startsWith(method + ':')), 'Objective-C: ' + method);
   }
@@ -476,4 +513,154 @@ test('advertising id: the option reaches both bridges; the Android permission an
   const podspec = read('smartbee-pixel.podspec');
   assert.match(podspec, /s\.frameworks = 'AdSupport'/);
   assert.match(podspec, /s\.weak_frameworks = 'AppTrackingTransparency'/);
+});
+
+test('onDeferredDeepLink: a listener registered before the link arrives receives it once, through the native event', async () => {
+  const native = withLink(fakeNative());
+  const emitter = fakeEmitter(native.calls);
+  let created = 0;
+  const sb = createSmartBee(native, { emitter: () => { created++; return emitter; } });
+  const received = [];
+  sb.onDeferredDeepLink((deepLink, method) => received.push([deepLink, method]));
+  await tick();
+  assert.equal(created, 1);
+  assert.deepEqual(emitter.listeners.map((e) => e[0]), [DEFERRED_DEEP_LINK_EVENT]);
+  assert.deepEqual(native.calls, [['addListener', DEFERRED_DEEP_LINK_EVENT], ['getPendingDeferredDeepLink']], 'the bridge is asked for an earlier link only after the subscription exists');
+  emitter.emit(DEFERRED_DEEP_LINK_EVENT, { deepLink: '/promo/summer', method: 'referrer' });
+  assert.deepEqual(received, [['/promo/summer', 'referrer']]);
+  // A new listener replaces the old one without subscribing or asking again.
+  const other = [];
+  sb.onDeferredDeepLink((deepLink, method) => other.push([deepLink, method]));
+  await tick();
+  assert.equal(emitter.listeners.length, 1);
+  assert.equal(native.calls.length, 2);
+  emitter.emit(DEFERRED_DEEP_LINK_EVENT, { deepLink: 'myapp://promo/2', method: 'probabilistic' });
+  assert.equal(received.length, 1);
+  assert.deepEqual(other, [['myapp://promo/2', 'probabilistic']]);
+});
+
+test('onDeferredDeepLink: a listener registered after the link arrived gets the link the bridge kept', async () => {
+  const native = withLink(fakeNative(), { deepLink: 'https://shop.example/promo', method: 'referrer' });
+  const sb = createSmartBee(native, { emitter: fakeEmitter });
+  const received = [];
+  sb.onDeferredDeepLink((deepLink, method) => received.push([deepLink, method]));
+  assert.deepEqual(received, [], 'delivered asynchronously');
+  await tick();
+  assert.deepEqual(received, [['https://shop.example/promo', 'referrer']]);
+});
+
+test('onDeferredDeepLink: null removes the listener and the subscription; a link that arrives meanwhile waits for the next one', async () => {
+  const native = withLink(fakeNative());
+  const emitter = fakeEmitter();
+  const sb = createSmartBee(native, { emitter: () => emitter });
+  const first = [];
+  sb.onDeferredDeepLink((deepLink, method) => first.push([deepLink, method]));
+  await tick();
+  const handler = emitter.listeners[0][1];
+  sb.onDeferredDeepLink(null);
+  assert.equal(emitter.removed, 1);
+  assert.equal(emitter.listeners.length, 0);
+  // An event that was already on its way when the listener was removed.
+  handler({ deepLink: '/late', method: 'referrer' });
+  assert.deepEqual(first, []);
+  const second = [];
+  sb.onDeferredDeepLink((deepLink, method) => second.push([deepLink, method]));
+  assert.deepEqual(second, [['/late', 'referrer']], 'handed over at registration');
+  await tick();
+  assert.equal(emitter.listeners.length, 1, 'subscribed again');
+  assert.deepEqual(native.calls, [['getPendingDeferredDeepLink'], ['getPendingDeferredDeepLink']], 'the bridge is asked again');
+  // A link the bridge answers after the listener was removed waits as well.
+  sb.onDeferredDeepLink(null);
+  native.pendingLink = { deepLink: '/kept', method: 'probabilistic' };
+  const third = [];
+  sb.onDeferredDeepLink((deepLink, method) => third.push([deepLink, method]));
+  sb.onDeferredDeepLink(null);
+  await tick();
+  assert.deepEqual(third, []);
+  const fourth = [];
+  sb.onDeferredDeepLink((deepLink, method) => fourth.push([deepLink, method]));
+  assert.deepEqual(fourth, [['/kept', 'probabilistic']]);
+  await tick();
+  assert.deepEqual(fourth, [['/kept', 'probabilistic']], 'the bridge answered it once');
+});
+
+test('onDeferredDeepLink: invalid arguments and payloads are ignored, a throwing listener does not break anything', async () => {
+  const native = withLink(fakeNative());
+  const emitter = fakeEmitter();
+  const warnings = [];
+  const sb = createSmartBee(native, { dev: true, warn: (m) => warnings.push(m), emitter: () => emitter });
+  sb.onDeferredDeepLink('not a function');
+  sb.onDeferredDeepLink(42);
+  assert.equal(emitter.listeners.length, 0);
+  assert.equal(native.calls.length, 0);
+  assert.equal(warnings.length, 2);
+  let calls = 0;
+  sb.onDeferredDeepLink(() => { calls++; throw new Error('listener crash'); });
+  await tick();
+  for (const body of [undefined, null, 'x', {}, { deepLink: '', method: 'referrer' }, { deepLink: '/a' }, { deepLink: 7, method: 'referrer' }, { deepLink: '/a', method: '' }]) {
+    emitter.emit(DEFERRED_DEEP_LINK_EVENT, body);
+  }
+  assert.equal(calls, 0);
+  assert.doesNotThrow(() => emitter.emit(DEFERRED_DEEP_LINK_EVENT, { deepLink: '/a', method: 'referrer' }));
+  assert.equal(calls, 1);
+  assert.ok(warnings.some((m) => m.includes('listener crash')));
+});
+
+test('onDeferredDeepLink: without the native module, the event emitter or the native method nothing breaks', async () => {
+  // No native module: the one generic warning.
+  const warnings = [];
+  const none = createSmartBee(null, { warn: (m) => warnings.push(m), emitter: fakeEmitter });
+  none.onDeferredDeepLink(() => {});
+  none.onDeferredDeepLink(null);
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /not linked/);
+
+  // An app whose native build predates getPendingDeferredDeepLink: a specific warning, once.
+  const old = [];
+  const stale = createSmartBee(fakeNative(), { warn: (m) => old.push(m), emitter: fakeEmitter });
+  stale.onDeferredDeepLink(() => {});
+  stale.onDeferredDeepLink(() => {});
+  assert.equal(old.length, 1);
+  assert.match(old[0], /rebuild the app/);
+
+  // No emitter, or one that fails: a link the bridge kept is still fetched.
+  for (const emitter of [undefined, () => null, () => ({}), () => { throw new Error('no emitter'); }]) {
+    const native = withLink(fakeNative(), { deepLink: '/promo', method: 'referrer' });
+    const received = [];
+    createSmartBee(native, { emitter }).onDeferredDeepLink((deepLink, method) => received.push([deepLink, method]));
+    await tick();
+    assert.deepEqual(received, [['/promo', 'referrer']]);
+  }
+
+  // A rejecting or throwing native call.
+  const broken = fakeNative();
+  broken.getPendingDeferredDeepLink = () => Promise.reject(new Error('bridge'));
+  assert.doesNotThrow(() => createSmartBee(broken, { emitter: fakeEmitter }).onDeferredDeepLink(() => {}));
+  broken.getPendingDeferredDeepLink = () => { throw new Error('bridge'); };
+  assert.doesNotThrow(() => createSmartBee(broken, { emitter: fakeEmitter }).onDeferredDeepLink(() => {}));
+  await tick();
+});
+
+test('deferred deep link: both native bridges register with the SDK, keep an early link and use the same event name', () => {
+  const kotlin = read('android/src/main/java/az/smartbee/pixel/reactnative/SmartBeePixelModule.kt');
+  assert.match(kotlin, new RegExp('const val EVENT_DEFERRED_DEEP_LINK = "' + DEFERRED_DEEP_LINK_EVENT + '"'));
+  assert.match(kotlin, /SmartBee\.onDeferredDeepLink \{ deepLink, method -> deliverDeferredDeepLink\(deepLink, method\) \}/);
+  assert.match(kotlin, /watchDeferredDeepLink\(this\)/, 'registered when the module is created');
+  for (const method of ['addListener', 'removeListeners', 'getPendingDeferredDeepLink']) {
+    assert.match(kotlin, new RegExp('@ReactMethod\\s+fun ' + method + '\\('), method);
+  }
+  assert.match(kotlin, /RCTDeviceEventEmitter::class\.java\)\.emit\(EVENT_DEFERRED_DEEP_LINK, linkMap\(deepLink, method\)\)/);
+  assert.match(kotlin, /pendingLink\.also \{ pendingLink = null \}/, 'answered once');
+
+  const swift = read('ios/SmartBeePixelBridge.swift');
+  assert.match(swift, new RegExp('static let deferredDeepLinkEvent = "' + DEFERRED_DEEP_LINK_EVENT + '"'));
+  assert.match(swift, /final class SmartBeePixelBridge: RCTEventEmitter \{/);
+  assert.match(swift, /override func supportedEvents\(\) -> \[String\]! \{/);
+  assert.match(swift, /SmartBee\.onDeferredDeepLink \{ deepLink, method in/);
+  assert.match(swift, /override init\(\) \{\s*super\.init\(\)\s*SmartBeePixelBridge\.watchDeferredDeepLink\(self\)/, 'registered when the bridge is created');
+  assert.match(swift, /sendEvent\(withName: SmartBeePixelBridge\.deferredDeepLinkEvent, body: \["deepLink": deepLink, "method": method\]\)/);
+  assert.match(swift, /SmartBeePixelBridge\.pendingLink = nil/, 'answered once');
+  assert.match(read('ios/SmartBeePixelBridge.m'), /RCT_EXTERN_MODULE\(SmartBeePixel, RCTEventEmitter\)/);
+  assert.match(read('index.d.ts'), /onDeferredDeepLink\(listener: SmartBeeDeferredDeepLinkListener \| null\): void;/);
+  assert.match(read('index.d.ts'), /export type SmartBeeAttributionMethod = 'referrer' \| 'probabilistic';/);
 });

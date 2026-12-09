@@ -23,6 +23,7 @@ const SmartBee = {
   flush: fn(() => {}),
   handleDeepLink: fn(() => {}),
   getAnonymousId: fn(() => Promise.resolve(null)),
+  onDeferredDeepLink: fn(() => {}),
 };
 
 module.exports = { __esModule: true, default: SmartBee, SmartBee, VERSION };

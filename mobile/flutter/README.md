@@ -42,6 +42,7 @@ SmartBee.reset();
 | `SmartBee.reset()` · `SmartBee.flush()` | |
 | `SmartBee.handleDeepLink(String url)` | |
 | `SmartBee.getAnonymousId()` | `Future<String?>` |
+| `SmartBee.onDeferredDeepLink(SmartBeeDeferredDeepLinkListener? listener)` | `listener(String deepLink, String method)`, `method`: `'referrer'` or `'probabilistic'`; see [Install attribution](#install-attribution). |
 | `SmartBee.sdkVersion` · `SmartBee.version` | The package version; the native cores inside it are released together with it. |
 
 - **Initialise in one place**, once, as early as possible. `init` completes with `true` when the plugin accepted the call and handed it to the native SDK (plugin registered, key well-formed) and with `false` otherwise; it never throws. `true` is not a statement about the native SDK itself: for example, in a process of a multi-process Android app that is not the main process the call is accepted but the SDK stays disabled there. A repeated `init` does not restart the SDK or change the key: it is passed on to the native SDK, which applies only its more restrictive options (purposes set to `false` in `consent`, `collectAdvertisingId: false`), and a warning is logged.
@@ -61,6 +62,22 @@ Collected and sent only while advertising consent (`consent.ads`) is given; when
 
 ```xml
 <uses-permission android:name="com.google.android.gms.permission.AD_ID" tools:node="remove" />
+```
+
+## Install attribution
+
+SDK 1.2+ ([spec/PROTOCOL.md](../../spec/PROTOCOL.md), section 10). A tracking link (`https://c.cdnsb.net/l/{slug}`, created in the admin panel) records the click and sends the visitor to the store. At the first launch the native SDK sends what the store hands over (Android: the Play install referrer, read only when the app adds `implementation 'com.android.installreferrer:installreferrer:2.2'` to `android/app/build.gradle`; iOS: the Apple Search Ads attribution token, nothing to add), the server links the install to the click and answers with the deep link the click carried. Nothing here is required for ordinary event collection; what exactly is sent is described in the READMEs of the [Android](../android/README.md#install-attribution) and [iOS](../ios/README.md#install-attribution) SDKs.
+
+- **`SmartBee.onDeferredDeepLink(listener)`** registers the listener that receives that link: `listener(deepLink, method)`, where `deepLink` is the link as configured on the tracking link (`/promo/summer`, an `https://` URL or `myapp://promo/summer`) and `method` is `'referrer'` (deterministic) or `'probabilistic'` (a match by IP address and device within 24 hours, which can be wrong). The native SDK hands the link out at most once per install and deletes it after delivery; it is not delivered again after a restart, `reset()` or a consent change. The listener is called from a platform-channel callback when the link arrives or, when it is registered after that, right after registration (asynchronously). `null` removes the listener; a link that arrives while no listener is set waits for the next one. The SDK does not open the link: navigate yourself, and pass the URL to `handleDeepLink` if you want a `DeepLinkOpen` event for it.
+- **How the plugin hands it over.** The native plugin registers with the native SDK when it is attached to the engine and keeps the link until Dart takes it. The plugin owns that registration: do not call the native `SmartBee.onDeferredDeepLink` from your own Kotlin or Swift code, the two would overwrite each other. On the first `onDeferredDeepLink(fn)` the Dart side asks the plugin once for a link that arrived earlier (`getPendingDeferredDeepLink`); from then on the plugin forwards a new link as the `onDeferredDeepLink` method call on the same channel, and keeps it when Dart does not confirm. `onDeferredDeepLink(null)` and a following registration ask again; a hot restart goes through the same path, so a link that arrived in between is not lost. The link is held in the plugin's memory while it waits: if the process is killed before any `onDeferredDeepLink(fn)` call, it is gone (the native SDK has already deleted it).
+
+```dart
+SmartBee.onDeferredDeepLink((deepLink, method) {
+  // deepLink: '/promo/summer', 'https://shop.az/promo/summer' or 'myapp://promo/summer'
+  // method: 'referrer' (deterministic) or 'probabilistic' (a guess)
+  if (method == 'referrer') router.go(deepLink);
+});
+SmartBee.onDeferredDeepLink(null);   // removes the listener
 ```
 
 ## Supported versions

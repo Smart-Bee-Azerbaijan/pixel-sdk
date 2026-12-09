@@ -242,6 +242,9 @@ public enum SmartBee {
     private static let kindReset = 2
     private static let kindLifecycle = 3
     private static let kindRestrict = 4
+    /// `onDeferredDeepLink` qeydiyyatı: öz növüdür ki, gözləmə siyahısının adi çağırış həddi onu atmasın və həyat dövrü
+    /// çağırışları ilə birləşməsin; ardıcıl qeydiyyatlardan sonuncusu qalır.
+    private static let kindListener = 5
 
     /// `initialize` bitənə qədər gözləyən çağırış. `discard`: çağırış icra olunmadan atılırsa onun qoyduğu qadağaları
     /// götürür. `denies` / `deniesAds`: razılıq çağırışı analitikanı / reklamı rədd edir. `persistNow`: icradan sonra
@@ -276,6 +279,9 @@ public enum SmartBee {
     private static var cachedAnonymousId: String?
     /// Sıfırdan böyükdürsə anonim ID-ni dəyişən çağırış (reset, razılığın geri alınması) hələ icra olunmayıb.
     private static var idHolds = 0
+    /// `onDeferredDeepLink` qeydiyyatlarının nəsil nömrəsi (yalnız `lock` altında): nüvə keçidi silib əsas axına ötürənə
+    /// qədər dinləyici dəyişibsə köhnəlmiş çağırış işləmir və keçidi nüvəyə qaytarır (bax `Core.restoreDeferredLink`).
+    private static var listenerGeneration = 0
     private static var observers: [NSObjectProtocol] = []
     /// Başlanğıcın parametrləri: yaddaş oxunmayanda başlanğıc təxirə salınır və sonra təkrarlanır. Nüvə başlayandan sonra nil.
     private static var bootArgs: (key: String, options: SmartBeeOptions, env: AppleEnv)?
@@ -434,6 +440,41 @@ public enum SmartBee {
             return
         }
         post { $0.onDeepLink(text, at: at) }
+    }
+
+    /// Registers the listener for the deferred deep link of a tracking-link install (PROTOCOL.md, section 10.5).
+    ///
+    /// When the server attributes the first launch of this app to a click on a tracking link, the listener receives
+    /// the link's deep link (as configured on the link: `myapp://promo/summer`, `/promo/summer`, `https://…`) and the
+    /// attribution method: `referrer` (deterministic) or `probabilistic` (a match by IP address and device within
+    /// 24 hours, which can be wrong). It is called at most once per install, on the main thread. A listener registered
+    /// after the server has answered is called immediately; the value is deleted after delivery and is never delivered
+    /// twice, not after a restart, `reset()` or a consent change either. Passing `nil` removes the listener. The SDK
+    /// does not open the link.
+    public static func onDeferredDeepLink(_ listener: ((String, String) -> Void)?) {
+        lock.lock()
+        listenerGeneration += 1
+        let generation = listenerGeneration
+        lock.unlock()
+        var wrapped: ((String, String) -> Void)?
+        if let call = listener {
+            // Dinləyici həmişə əsas axında çağırılır; nüvə onu SDK növbəsindən çağırır. Bu arada tətbiq dinləyicini
+            // dəyişibsə (və ya götürübsə) köhnə dinləyici işləmir: keçid nüvəyə qaytarılır və indiki dinləyiciyə verilir.
+            wrapped = { link, method in
+                DispatchQueue.main.async {
+                    lock.lock()
+                    let current = listenerGeneration == generation
+                    lock.unlock()
+                    if current {
+                        call(link, method)
+                    } else {
+                        post(kind: kindListener) { $0.restoreDeferredLink(link, method: method) }
+                    }
+                }
+            }
+        }
+        // Öz növü ilə: `initialize`-dən əvvəl çağırılanda adi çağırışların həddi onu atmır (bax `addPending`).
+        post(kind: kindListener) { $0.onDeferredDeepLink(wrapped) }
     }
 
     /// The current anonymous id, or `nil` when the SDK has not started, analytics consent is missing or not known yet.

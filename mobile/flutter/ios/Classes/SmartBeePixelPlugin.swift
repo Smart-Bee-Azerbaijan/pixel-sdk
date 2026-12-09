@@ -6,9 +6,62 @@ public class SmartBeePixelPlugin: NSObject, FlutterPlugin {
     /// The `debug` option of the last `start` call. Method calls arrive on the main thread.
     private var debug = false
 
+    /// The Dart-side method that receives the deferred deep link as `{deepLink, method}` (see lib/smartbee_pixel.dart).
+    private static let deferredDeepLinkMethod = "onDeferredDeepLink"
+
+    // The deferred deep link (spec/PROTOCOL.md 10.5), process-wide: the native SDK hands it out once, so the plugin keeps
+    // it until Dart can take it. Dart announces itself with `getPendingDeferredDeepLink`; from then on a link is
+    // forwarded as a method call, and waits again when Dart does not answer `true` (after a hot restart, say).
+    private static let linkLock = NSLock()
+    private static var linkWatched = false
+    private static var pendingLink: (deepLink: String, method: String)?
+    private static var dartListening = false
+    /// The channel of the engine registered last; the forwarded call goes there.
+    private static var linkChannel: FlutterMethodChannel?
+
     public static func register(with registrar: FlutterPluginRegistrar) {
         let channel = FlutterMethodChannel(name: "az.smartbee/pixel", binaryMessenger: registrar.messenger())
         registrar.addMethodCallDelegate(SmartBeePixelPlugin(), channel: channel)
+        // The deferred deep link is taken from the native SDK as soon as the plugin exists and kept until Dart takes it
+        // (see "getPendingDeferredDeepLink" below).
+        watchDeferredDeepLink(channel)
+    }
+
+    /// Remembers the channel and registers with the SDK once per process.
+    private static func watchDeferredDeepLink(_ channel: FlutterMethodChannel) {
+        linkLock.lock()
+        linkChannel = channel
+        dartListening = false
+        let register = !linkWatched
+        linkWatched = true
+        linkLock.unlock()
+        // Before SmartBee.initialize the registration waits in the SDK; the SDK calls back at most once per install, on the main thread.
+        if register {
+            SmartBee.onDeferredDeepLink { deepLink, method in
+                SmartBeePixelPlugin.deliverDeferredDeepLink(deepLink, method: method)
+            }
+        }
+    }
+
+    /// Forwards the link to Dart once Dart has asked for a pending one; otherwise, and when Dart does not answer `true`,
+    /// the link waits for the next `getPendingDeferredDeepLink`. Runs on the main thread (platform channels need it).
+    private static func deliverDeferredDeepLink(_ deepLink: String, method: String) {
+        if !Thread.isMainThread {
+            DispatchQueue.main.async { SmartBeePixelPlugin.deliverDeferredDeepLink(deepLink, method: method) }
+            return
+        }
+        linkLock.lock()
+        let channel = dartListening ? linkChannel : nil
+        if channel == nil { pendingLink = (deepLink, method) }
+        linkLock.unlock()
+        guard let target = channel else { return }
+        target.invokeMethod(SmartBeePixelPlugin.deferredDeepLinkMethod, arguments: ["deepLink": deepLink, "method": method]) { reply in
+            if (reply as? Bool) == true { return }
+            SmartBeePixelPlugin.linkLock.lock()
+            SmartBeePixelPlugin.pendingLink = (deepLink, method)
+            SmartBeePixelPlugin.dartListening = false
+            SmartBeePixelPlugin.linkLock.unlock()
+        }
     }
 
     /// `URL(string:)` rejects text with spaces or non-ASCII characters; such a link is percent-encoded and tried again.
@@ -97,6 +150,20 @@ public class SmartBeePixelPlugin: NSObject, FlutterPlugin {
             result(nil)
         case "getAnonymousId":
             result(SmartBee.anonymousId)
+        // The deferred deep link that arrived while Dart was not listening (before the first `onDeferredDeepLink` call,
+        // or before a hot restart): `{deepLink, method}`, answered once, else nil. From this call on a new link is
+        // forwarded to Dart as a method call (see `deliverDeferredDeepLink`).
+        case "getPendingDeferredDeepLink":
+            SmartBeePixelPlugin.linkLock.lock()
+            SmartBeePixelPlugin.dartListening = true
+            let link = SmartBeePixelPlugin.pendingLink
+            SmartBeePixelPlugin.pendingLink = nil
+            SmartBeePixelPlugin.linkLock.unlock()
+            if let link = link {
+                result(["deepLink": link.deepLink, "method": link.method])
+            } else {
+                result(nil)
+            }
         default:
             result(FlutterMethodNotImplemented)
         }

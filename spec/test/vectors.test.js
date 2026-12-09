@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, readdirSync } from 'node:fs';
-import { createHash } from 'node:crypto';
+import { createHash, createPublicKey, verify as cryptoVerify } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import Ajv2020 from 'ajv/dist/2020.js';
@@ -103,4 +103,53 @@ test('vectors/identity.json və sanitize-props.json: hash-lər hashing.json ilə
   const traits = load('vectors/sanitize-props.json').cases.find((c) => c.kind === 'traits' && c.input.email === '  User@Example.COM ');
   assert.equal(traits.expected.email_sha256, sha256('user@example.com'));
   assert.equal(traits.expected.phone_sha256, sha256('994501234567'));
+});
+
+// SKAdNetwork postback vectors (PROTOCOL.md 11.1): Apple's documented example postbacks and derived negatives. The
+// signatures are recomputed here with Node's crypto and Apple's P-256 key from the file itself: no network, no server.
+test('vectors/skan-postbacks.json: quruluş və imzalar', () => {
+  const data = load('vectors/skan-postbacks.json');
+  assert.equal(typeof data.description, 'string');
+  assert.equal(data.separator, '\u2063');
+  const pub = createPublicKey({ key: Buffer.from(data.public_key_p256_spki_base64, 'base64'), format: 'der', type: 'spki' });
+  assert.equal(pub.asymmetricKeyDetails.namedCurve, 'prime256v1');
+  for (const v of ['2.0', '2.1', '2.2', '3.0', '4.0']) assert.ok(Array.isArray(data.signed_fields[v]) && data.signed_fields[v][0] === 'version', v);
+  const signedString = (p) => {
+    const fields = data.signed_fields[p.version];
+    if (!fields) return null;
+    const parts = [];
+    for (const f of fields) {
+      const opt = f.endsWith('?');
+      const name = opt ? f.slice(0, -1) : f;
+      if (!(name in p)) { if (opt) continue; return null; }
+      parts.push(String(p[name]));
+    }
+    return parts.join(data.separator);
+  };
+  const verifies = (p) => {
+    const s = signedString(p);
+    if (s === null || typeof p['attribution-signature'] !== 'string') return false;
+    try { return cryptoVerify('sha256', Buffer.from(s, 'utf8'), { key: pub, dsaEncoding: 'der' }, Buffer.from(p['attribution-signature'], 'base64')); } catch { return false; }
+  };
+  assert.ok(Array.isArray(data.cases) && data.cases.length >= 10, 'ən azı 10 giriş');
+  const names = new Set();
+  let apple = 0;
+  for (const c of data.cases) {
+    assert.ok(typeof c.name === 'string' && c.name.length > 0, 'ad boşdur');
+    assert.ok(!names.has(c.name), `ad təkrarlanır: ${c.name}`);
+    names.add(c.name);
+    assert.ok(isObject(c.postback) && isObject(c.expected), c.name);
+    assert.ok(typeof c.source === 'string' || (c.synthetic === true && typeof c.derived_from === 'string'), c.name);
+    assert.equal(signedString(c.postback), c.signed_string, `signed_string: ${c.name}`);
+    assert.ok(JSON.stringify(c.postback).length <= 4096, `4 KB həddi: ${c.name}`);
+    if (c.source) {
+      apple += 1;
+      assert.equal(verifies(c.postback), true, `Apple nümunəsi imzalanmış açarla yoxlanmalıdır: ${c.name}`);
+      assert.equal(c.expected.signature_valid, true, c.name);
+    }
+    if (c.expected.signature_valid === true || c.expected.signature_valid === false) assert.equal(verifies(c.postback), c.expected.signature_valid, c.name);
+    if (c.expected.signature_valid === null) assert.equal(data.signed_fields[c.postback.version], undefined, `null yalnız naməlum versiya üçün: ${c.name}`);
+    if (c.expected.stored === false) assert.ok(c.postback.version === '1.0' || !('transaction-id' in c.postback) || !('app-id' in c.postback) || !('ad-network-id' in c.postback), c.name);
+  }
+  assert.ok(apple >= 5, 'Apple-ın beş sənədləşmiş nümunəsi');
 });

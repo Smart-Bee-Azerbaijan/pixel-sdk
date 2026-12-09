@@ -81,6 +81,9 @@ internal class FakeTransport : Transport {
     var respond: ((JSONObject) -> Int)? = null
     val bodies = ArrayList<String>()
 
+    /** Verilibsə qəbul cavabının (2xx) gövdəsi toplunun özünə görə qurulur (`install` obyekti üçün, PROTOCOL.md 10.5). */
+    var postBody: ((JSONObject) -> String?)? = null
+
     override fun post(url: String, json: String): HttpResult {
         if (throwOnPost) throw IllegalStateException("network down")
         urls.add(url)
@@ -88,7 +91,7 @@ internal class FakeTransport : Transport {
         val batch = JSONObject(json)
         val code = respond?.invoke(batch) ?: status
         if (respond == null || code in 200..299) posts.add(batch)
-        return HttpResult(code, if (code in 200..299) null else postError, retryAfterSec = retryAfter)
+        return HttpResult(code, if (code in 200..299) postBody?.invoke(batch) else postError, retryAfterSec = retryAfter)
     }
 
     /** Konfiq sorğusu gələn anda çağırılır. */
@@ -118,11 +121,31 @@ internal class FakeEnv : Env {
     /** Reklam ID-sinin mənbəyi; null: tətbiqdə Google kitabxanası yoxdur. */
     var adLookup: AdIdLookup? = null
 
+    /** Play install referrer-in mənbəyi; null: tətbiqdə kitabxana yoxdur. */
+    var referrer: ReferrerLookup? = null
+
     /** true: bloklayan iş dərhal icra olunmur, test [runOffloaded] çağırana qədər gözləyir (yavaş oxuma). */
     var deferOffload = false
     val offloaded = ArrayList<Pair<() -> Unit, () -> Unit>>()
 
+    /** true: əsas axına göndərilən işlər dərhal icra olunmur, test [runMain] çağırana qədər gözləyir. */
+    var deferMain = false
+    val mainWork = ArrayList<() -> Unit>()
+
     override fun adIdLookup(): AdIdLookup? = adLookup
+
+    override fun referrerLookup(): ReferrerLookup? = referrer
+
+    override fun main(work: () -> Unit) {
+        if (deferMain) mainWork.add(work) else work()
+    }
+
+    /** Əsas axına göndərilmiş gözləyən işləri icra edir. */
+    fun runMain() {
+        val waiting = ArrayList(mainWork)
+        mainWork.clear()
+        for (work in waiting) work()
+    }
 
     override fun offload(work: () -> Unit, done: () -> Unit) {
         if (deferOffload) offloaded.add(work to done) else super.offload(work, done)

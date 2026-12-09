@@ -17,6 +17,8 @@ public protocol FlutterBinaryMessenger: NSObjectProtocol {}
 
 open class FlutterMethodChannel: NSObject {
     public init(name: String, binaryMessenger: FlutterBinaryMessenger) {}
+
+    public func invokeMethod(_ method: String, arguments: Any?, result callback: FlutterResult? = nil) {}
 }
 
 public protocol FlutterPlugin: NSObjectProtocol {

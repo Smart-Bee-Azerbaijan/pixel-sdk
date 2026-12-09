@@ -36,6 +36,14 @@ final class JavaNullCalls {
 
         SmartBee.handleDeepLink(null);
 
+        // Təxirə salınmış dərin keçid: null dinləyicini götürür, Java forması funksional interfeysdir.
+        SmartBee.onDeferredDeepLink(null);
+        SmartBee.setDeferredDeepLinkListener(null);
+        SmartBee.setDeferredDeepLinkListener((deepLink, method) -> {
+            if (deepLink == null || method == null) throw new AssertionError("deferred deep link arguments");
+        });
+        SmartBee.setDeferredDeepLinkListener(null);
+
         Map<String, Object> values = new HashMap<>();
         values.put(null, "null key");
         values.put("nothing", null);

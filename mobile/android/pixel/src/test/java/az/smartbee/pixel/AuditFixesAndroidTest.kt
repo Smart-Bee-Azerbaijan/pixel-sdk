@@ -307,7 +307,7 @@ class AuditFixesAndroidTest {
     fun testHooksAndWrapperFieldsAreNotPublic() {
         val publicMethods = SmartBee::class.java.declaredMethods.filter { Modifier.isPublic(it.modifiers) && !it.isSynthetic }.map { it.name }.toSet()
         assertEquals(
-            setOf("init", "track", "identify", "screen", "setConsent", "reset", "flush", "handleDeepLink", "getAnonymousId", "getSdkVersion"),
+            setOf("init", "track", "identify", "screen", "setConsent", "reset", "flush", "handleDeepLink", "getAnonymousId", "getSdkVersion", "onDeferredDeepLink", "setDeferredDeepLinkListener"),
             publicMethods,
         )
         assertTrue(SmartBee::class.java.declaredFields.filter { it.name != "INSTANCE" }.none { Modifier.isPublic(it.modifiers) })

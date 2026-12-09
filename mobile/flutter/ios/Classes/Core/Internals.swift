@@ -138,6 +138,10 @@ protocol Env: AnyObject {
     /// Bu sistemdə izləmə üçün App Tracking Transparency icazəsi tələb olunursa (iOS / tvOS 14+) true.
     /// Sistemə müraciət etmir (ATT vəziyyətini oxumur).
     func attRequired() -> Bool
+    /// Apple Search Ads atribusiya nişanı (PROTOCOL.md 10.3); yoxdursa (iOS 14.3-dən köhnə sistem, simulyator, xəta,
+    /// başqa platforma) nil. Yalnız ilk açılışda, `AppInstall` qurulanda çağırılır; icazə və ATT pəncərəsi tələb etmir,
+    /// əsas axından kənarda işləməlidir (çağırış bir az çəkə bilər).
+    func attributionToken() -> String?
     /// [0, 1) aralığında təsadüfi ədəd (fasilələrin kənarlaşması üçün).
     func random() -> Double
     func log(_ message: String)
@@ -145,6 +149,7 @@ protocol Env: AnyObject {
 
 extension Env {
     func attRequired() -> Bool { return false }
+    func attributionToken() -> String? { return nil }
     func random() -> Double { return Double.random(in: 0..<1) }
 }
 

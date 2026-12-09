@@ -121,6 +121,8 @@ class AndroidLayerTest {
 
     @Test
     fun deviceContextHasRequiredFields() {
+        // Robolectric manifestdəki adi icazələri özü vermir: cihazda birləşdirilmiş manifest onu verir.
+        org.robolectric.Shadows.shadowOf(context.applicationContext as android.app.Application).grantPermissions(android.Manifest.permission.ACCESS_NETWORK_STATE)
         val ctx = AndroidEnv(context).deviceContext()
         assertEquals(context.packageName, ctx.getJSONObject("app").getString("id"))
         assertEquals("Android", ctx.getJSONObject("os").getString("name"))
@@ -134,8 +136,9 @@ class AndroidLayerTest {
         assertTrue(network.has("metered"))
         val app = ctx.getJSONObject("app")
         assertTrue(app.has("debuggable"))
-        assertTrue(app.getString("installed_at"), app.getString("installed_at").endsWith("Z"))
-        assertTrue(app.getString("updated_at").endsWith("Z"))
+        // Yalnız tarix: vaxt dəqiqliyi cihaz identifikatoruna çevrilməsin (audit).
+        assertTrue(app.getString("installed_at"), Regex("""\d{4}-\d{2}-\d{2}""").matches(app.getString("installed_at")))
+        assertTrue(Regex("""\d{4}-\d{2}-\d{2}""").matches(app.getString("updated_at")))
         assertTrue(app.getBoolean("notifications"))
         assertEquals(34, ctx.getJSONObject("os").getInt("api"))
         assertTrue(ctx.getJSONObject("device").has("emulator"))
@@ -143,6 +146,20 @@ class AndroidLayerTest {
         val clamped = Util.clampContext(JSONObject(ctx.toString()))
         assertEquals(network.getString("type"), clamped.getJSONObject("network").getString("type"))
         assertTrue(clamped.getJSONObject("app").has("debuggable"))
+    }
+
+    @Test
+    fun networkIsOmittedEntirelyWithoutThePermission() {
+        // Tətbiq ACCESS_NETWORK_STATE-i manifestdən çıxarıbsa: nə növ, nə operator, nə SIM ölkəsi göndərilir.
+        val app = context.applicationContext as android.app.Application
+        org.robolectric.Shadows.shadowOf(app).denyPermissions(android.Manifest.permission.ACCESS_NETWORK_STATE)
+        try {
+            val ctx = AndroidEnv(context).deviceContext()
+            assertFalse("icazəsiz network obyekti yoxdur", ctx.has("network"))
+            assertTrue(ctx.getJSONObject("app").has("debuggable"))
+        } finally {
+            org.robolectric.Shadows.shadowOf(app).grantPermissions(android.Manifest.permission.ACCESS_NETWORK_STATE)
+        }
     }
 
     @Test

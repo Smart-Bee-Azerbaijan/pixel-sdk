@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
@@ -24,8 +25,19 @@ void main() {
   });
 
   tearDown(() {
+    SmartBee.onDeferredDeepLink(null);
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(channel, null);
   });
+
+  /// A method call from the native plugin to Dart: the decoded answer, or null when Dart answered "not implemented".
+  Future<Object?> fromNative(String method, Object? arguments) async {
+    final completer = Completer<ByteData?>();
+    ServicesBinding.instance.channelBuffers.push(channel.name, channel.codec.encodeMethodCall(MethodCall(method, arguments)), completer.complete);
+    final reply = await completer.future;
+    return reply == null ? null : channel.codec.decodeEnvelope(reply);
+  }
+
+  Future<void> settle() => Future<void>.delayed(Duration.zero);
 
   test('init forwards the options and the wrapper version and completes with true', () async {
     expect(
@@ -167,6 +179,90 @@ void main() {
     expect(await SmartBee.getAnonymousId(), isNull);
   });
 
+  test('onDeferredDeepLink: a listener set before the link arrives receives it once, forwarded by the native side', () async {
+    final received = <List<String>>[];
+    SmartBee.onDeferredDeepLink((deepLink, method) => received.add([deepLink, method]));
+    await settle();
+    expect(calls.map((c) => c.method), ['getPendingDeferredDeepLink'], reason: 'the native side is asked for an earlier link');
+    expect(await fromNative('onDeferredDeepLink', {'deepLink': '/promo/summer', 'method': 'referrer'}), isTrue);
+    expect(received, [
+      ['/promo/summer', 'referrer'],
+    ]);
+    // A new listener replaces the old one without asking again; the same link is never handed out twice.
+    final other = <List<String>>[];
+    SmartBee.onDeferredDeepLink((deepLink, method) => other.add([deepLink, method]));
+    await settle();
+    expect(calls.length, 1);
+    expect(await fromNative('onDeferredDeepLink', {'deepLink': '/promo/summer', 'method': 'referrer'}), isTrue);
+    expect(other, isEmpty);
+    expect(await fromNative('onDeferredDeepLink', {'deepLink': 'myapp://promo/2', 'method': 'probabilistic'}), isTrue);
+    expect(other, [
+      ['myapp://promo/2', 'probabilistic'],
+    ]);
+    expect(received.length, 1);
+  });
+
+  test('onDeferredDeepLink: a listener set after the link arrived gets the link the native side kept', () async {
+    handler = (call) => call.method == 'getPendingDeferredDeepLink' ? {'deepLink': 'https://shop.example/promo', 'method': 'referrer'} : null;
+    final received = <List<String>>[];
+    SmartBee.onDeferredDeepLink((deepLink, method) => received.add([deepLink, method]));
+    expect(received, isEmpty, reason: 'delivered asynchronously');
+    await settle();
+    expect(received, [
+      ['https://shop.example/promo', 'referrer'],
+    ]);
+  });
+
+  test('onDeferredDeepLink: null removes the listener; a link that arrives meanwhile waits for the next one', () async {
+    final first = <List<String>>[];
+    SmartBee.onDeferredDeepLink((deepLink, method) => first.add([deepLink, method]));
+    await settle();
+    SmartBee.onDeferredDeepLink(null);
+    expect(await fromNative('onDeferredDeepLink', {'deepLink': '/late', 'method': 'referrer'}), isTrue);
+    expect(first, isEmpty);
+    final second = <List<String>>[];
+    SmartBee.onDeferredDeepLink((deepLink, method) => second.add([deepLink, method]));
+    expect(
+      second,
+      [
+        ['/late', 'referrer'],
+      ],
+      reason: 'handed over at registration',
+    );
+    await settle();
+    expect(calls.where((c) => c.method == 'getPendingDeferredDeepLink').length, 2, reason: 'asked again after a new registration');
+  });
+
+  test('onDeferredDeepLink: invalid values are ignored; a throwing listener and unknown native calls do not break anything', () async {
+    var count = 0;
+    SmartBee.onDeferredDeepLink((_, _) {
+      count++;
+      throw StateError('listener crash');
+    });
+    await settle();
+    for (final body in <Object?>[
+      null,
+      'x',
+      <String, Object?>{},
+      {'deepLink': '', 'method': 'referrer'},
+      {'deepLink': '/a'},
+      {'deepLink': 7, 'method': 'referrer'},
+      {'deepLink': '/a', 'method': ''},
+    ]) {
+      expect(await fromNative('onDeferredDeepLink', body), isTrue, reason: '$body');
+    }
+    expect(count, 0);
+    expect(await fromNative('onDeferredDeepLink', {'deepLink': '/crash', 'method': 'referrer'}), isTrue);
+    expect(count, 1);
+    expect(await fromNative('somethingElse', null), isNull, reason: 'not implemented');
+    // A malformed answer to getPendingDeferredDeepLink is ignored as well.
+    SmartBee.onDeferredDeepLink(null);
+    handler = (call) => call.method == 'getPendingDeferredDeepLink' ? {'deepLink': 7} : null;
+    SmartBee.onDeferredDeepLink((_, _) => count++);
+    await settle();
+    expect(count, 1);
+  });
+
   packagingTests(channel, calls);
 
   test('very deep props are cut off and a circular reference does not loop forever', () async {
@@ -216,14 +312,24 @@ void packagingTests(MethodChannel channel, List<MethodCall> calls) {
     }
     // Every method the Dart side sends must have a counterpart in both native plugins.
     final dart = File('lib/smartbee_pixel.dart').readAsStringSync();
-    final methods = RegExp(r"_invoke<[^>]+>\('(\w+)'").allMatches(dart).map((m) => m.group(1)!).toSet();
-    expect(methods, {'start', 'track', 'identify', 'screen', 'setConsent', 'reset', 'flush', 'handleDeepLink', 'getAnonymousId'});
+    final methods = RegExp(r"_invoke<[^(]+>\('(\w+)'").allMatches(dart).map((m) => m.group(1)!).toSet();
+    expect(methods, {'start', 'track', 'identify', 'screen', 'setConsent', 'reset', 'flush', 'handleDeepLink', 'getAnonymousId', 'getPendingDeferredDeepLink'});
     final kotlin = File('android/src/main/kotlin/az/smartbee/pixel/flutter/SmartBeePixelPlugin.kt').readAsStringSync();
     final swift = File('ios/Classes/SmartBeePixelPlugin.swift').readAsStringSync();
     for (final method in methods) {
       expect(kotlin.contains('"$method" ->'), isTrue, reason: 'Kotlin: $method');
       expect(swift.contains('case "$method":'), isTrue, reason: 'Swift: $method');
     }
+    // The deferred deep link: both plugins register with the native SDK when they are attached, forward the link to
+    // Dart as the `onDeferredDeepLink` call and keep it until Dart confirms with `true`.
+    expect(kotlin.contains('SmartBee.onDeferredDeepLink { deepLink, method -> deliverDeferredDeepLink(deepLink, method) }'), isTrue);
+    expect(kotlin.contains('channel.invokeMethod(DEFERRED_DEEP_LINK_METHOD, linkMap(deepLink, method)'), isTrue);
+    expect(kotlin.contains('const val DEFERRED_DEEP_LINK_METHOD = "onDeferredDeepLink"'), isTrue);
+    expect(kotlin.contains('if (result != true) keep()'), isTrue);
+    expect(swift.contains('SmartBee.onDeferredDeepLink { deepLink, method in'), isTrue);
+    expect(swift.contains('private static let deferredDeepLinkMethod = "onDeferredDeepLink"'), isTrue);
+    expect(swift.contains('target.invokeMethod(SmartBeePixelPlugin.deferredDeepLinkMethod, arguments: ["deepLink": deepLink, "method": method])'), isTrue);
+    expect(swift.contains('if (reply as? Bool) == true { return }'), isTrue);
     // The native plugins default a missing consent purpose to false (consent fails closed).
     expect(kotlin.contains('rawConsent["analytics"] as? Boolean ?: false'), isTrue);
     expect(kotlin.contains('rawConsent["ads"] as? Boolean ?: false'), isTrue);

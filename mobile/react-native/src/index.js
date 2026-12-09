@@ -1,6 +1,6 @@
 'use strict';
 
-const { Linking, NativeModules, Platform } = require('react-native');
+const { Linking, NativeEventEmitter, NativeModules, Platform } = require('react-native');
 const { createSmartBee } = require('./api.js');
 
 /*
@@ -19,6 +19,9 @@ const SmartBee = createSmartBee(NativeModules.SmartBeePixel, {
   version: VERSION,
   platform: Platform.OS,
   linking: Linking,
+  // Created on the first onDeferredDeepLink() call, not at start-up: an app whose native build predates the deferred
+  // deep link event must not get React Native's warning about a module without addListener / removeListeners.
+  emitter: () => (NativeModules.SmartBeePixel && typeof NativeEventEmitter === 'function' ? new NativeEventEmitter(NativeModules.SmartBeePixel) : null),
 });
 
 // `import SmartBee from '@smartbee/pixel'`, `import { SmartBee } from '@smartbee/pixel'` (Babel / TypeScript interop)

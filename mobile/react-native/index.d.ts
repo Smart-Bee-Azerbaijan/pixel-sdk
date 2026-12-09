@@ -31,6 +31,15 @@ export interface SmartBeeOptions {
 
 export type SmartBeeProps = Record<string, unknown>;
 
+/**
+ * How the server matched an install to the click on a tracking link: `referrer` is deterministic, `probabilistic` is a
+ * match by IP address, device and time window that can be wrong.
+ */
+export type SmartBeeAttributionMethod = 'referrer' | 'probabilistic';
+
+/** Receives the deferred deep link of a tracking-link install (spec/PROTOCOL.md, section 10.5). */
+export type SmartBeeDeferredDeepLinkListener = (deepLink: string, method: SmartBeeAttributionMethod) => void;
+
 export interface SmartBeeApi {
   /** The SDK version (the wrapper and the native cores it contains are released together). */
   readonly sdkVersion: string;
@@ -79,6 +88,15 @@ export interface SmartBeeApi {
    * known yet, or the native module is not linked.
    */
   getAnonymousId(): Promise<string | null>;
+  /**
+   * Registers the listener for the deferred deep link of an install that came from a tracking link: the link as
+   * configured on the tracking link (`/promo/summer`, an `https://` URL or `myapp://…`) and how the install was matched.
+   * The native SDK hands the link out at most once per install and deletes it after delivery; the listener is called
+   * when the link arrives or, when it is registered after that (also after a JavaScript reload), right after
+   * registration, asynchronously. `null` removes the listener; a link that arrives while no listener is set waits for
+   * the next one. The SDK does not open the link.
+   */
+  onDeferredDeepLink(listener: SmartBeeDeferredDeepLinkListener | null): void;
 }
 
 /** The version of this package. */

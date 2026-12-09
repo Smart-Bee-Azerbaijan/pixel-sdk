@@ -18,14 +18,14 @@ The minimum versions of the two wrappers are the versions built in CI; older rel
 All SDKs share one public API and speak the same `/v1` protocol, documented in [`spec/`](spec/).
 A step-by-step integration guide (in Azerbaijani) with a platform switcher lives at **https://c.cdnsb.net/docs**, and a live playground at **https://c.cdnsb.net/demo**.
 
-> **Availability (before the `v1.0.0` tag).** Not every install path below works yet:
+> **Availability.** `1.1.0` is the first tagged release (`v1.1.0`); `1.0.0` was a pre-release build and should not be pinned.
 >
-> | Platform | Works today | Waiting for |
+> | Platform | How to add it | Waiting for |
 > |---|---|---|
-> | Web | yes — the snippet | — |
-> | Android | a pre-release build of `1.0.0` in the Maven repository at `https://c.cdnsb.net/maven`; it may still be rebuilt under the same version number | the `v1.0.0` tag, from which `1.0.0` is immutable |
-> | iOS | by branch or commit only (see [iOS](#ios-swift-package-manager)) | the `v1.0.0` tag, for `from: "1.0.0"` |
-> | Flutter | git dependency pinned to a commit (see [Flutter](#flutter)) | the `v1.0.0` tag and publication on pub.dev |
+> | Web | the snippet | — |
+> | Android | `az.smartbee:pixel:1.1.0` (or `1.+`) from the Maven repository at `https://c.cdnsb.net/maven` | — |
+> | iOS | Swift Package, `from: "1.1.0"` (see [iOS](#ios-swift-package-manager)) | — |
+> | Flutter | git dependency, `ref: v1.1.0` (see [Flutter](#flutter)) | publication on pub.dev |
 > | React Native | a tarball built from a clone with `npm pack` (see [React Native](#react-native)) | publication on npm |
 >
 > Until the tag exists, treat the public API as final but the artifacts as pre-release: the `1.0.0` files in the Maven repository can be replaced by a newer build, so do not pin their checksum yet.
@@ -40,6 +40,7 @@ A step-by-step integration guide (in Azerbaijani) with a platform switcher lives
 - [Tracking events](#tracking-events)
 - [Identifying users](#identifying-users)
 - [Screens and deep links](#screens-and-deep-links)
+- [Install attribution (SDK 1.2+)](#install-attribution-sdk-12)
 - [Consent](#consent)
 - [Automatic events](#automatic-events)
 - [Standard events](#standard-events)
@@ -108,9 +109,9 @@ dependencies {
 }
 ```
 
-> **Before the `v1.0.0` tag:** the `1.0.0` artifact in the Maven repository is a pre-release build and has been, and may again be, rebuilt in place. Do not record its checksum yet (a later build would fail your verification); set up the verification below once the tag exists.
+> `1.0.0` was a pre-release build that was rebuilt in place: do not pin it. From `1.1.0` onward a version is never rebuilt, so record the checksum of the version you reviewed.
 
-The repository is served by SmartBee and the artifacts are not PGP-signed, so, from the `v1.0.0` tag onward, pin what you have reviewed with [Gradle dependency verification](https://docs.gradle.org/current/userguide/dependency_verification.html):
+The repository is served by SmartBee and the artifacts are not PGP-signed, so, from `1.1.0` onward, pin what you have reviewed with [Gradle dependency verification](https://docs.gradle.org/current/userguide/dependency_verification.html):
 
 ```sh
 ./gradlew --write-verification-metadata sha256 help
@@ -122,19 +123,19 @@ This records the SHA-256 of every dependency in `gradle/verification-metadata.xm
 https://c.cdnsb.net/maven/az/smartbee/pixel/1.0.0/pixel-1.0.0.aar.sha256
 ```
 
-From the `v1.0.0` tag onward a released version is never rebuilt in place, and a changed checksum for the same version is a reason to stop and ask. (Before the tag, a changed checksum of `1.0.0` only means that the pre-release build was replaced.)
+From `1.1.0` onward a released version is never rebuilt in place, and a changed checksum for the same version is a reason to stop and ask.
 
 As an alternative, `implementation("az.smartbee:pixel:1.+")` picks up the latest 1.x release on every build. The trade-off: you get fixes without touching the build file, but an update reaches your release build without review, and dependency verification has to be refreshed for every new version.
 
-The only dependency is the Kotlin standard library (the SDK is compatible with Kotlin 1.9 and newer projects, and callable from Java). Its manifest declares two permissions: `INTERNET` and `com.google.android.gms.permission.AD_ID` (see [Advertising ID](#advertising-id) for how to remove the latter). In multi-process apps the SDK runs in the main process only.
+The only dependency is the Kotlin standard library (the SDK is compatible with Kotlin 1.9 and newer projects, and callable from Java). Its manifest declares three permissions: `INTERNET`; `ACCESS_NETWORK_STATE`, a normal permission that feeds `ctx.network` (connection type, metered, Data Saver, VPN, carrier) and can be removed with `tools:node="remove"`, after which no `network` object is sent; and `com.google.android.gms.permission.AD_ID` (see [Advertising ID](#advertising-id) for how to remove it). In multi-process apps the SDK runs in the main process only.
 
 ### iOS (Swift Package Manager)
 
-Until the `v1.0.0` tag is published, add the package by branch or, better, by an exact commit. In Xcode choose **File → Add Package Dependencies…**, enter the repository URL and select **Branch · main** or **Commit**. Or in `Package.swift`:
+In Xcode choose **File → Add Package Dependencies…**, enter the repository URL and select **Up to Next Major Version · 1.1.0**. Or in `Package.swift`:
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/Smart-Bee-Azerbaijan/pixel-sdk.git", branch: "main"),
+    .package(url: "https://github.com/Smart-Bee-Azerbaijan/pixel-sdk.git", from: "1.1.0"),
     // or pinned: .package(url: "https://github.com/Smart-Bee-Azerbaijan/pixel-sdk.git", revision: "<full commit SHA>"),
 ],
 targets: [
@@ -142,13 +143,13 @@ targets: [
 ]
 ```
 
-Once the tag exists, use **Up to Next Major Version · 1.0.0** (`from: "1.0.0"`).
+A branch (`branch: "main"`) or an exact commit (`revision:`) also works, but then new versions do not arrive by themselves.
 
 The package has no dependencies and ships a privacy manifest (`PrivacyInfo.xcprivacy`).
 
 ### Flutter
 
-Not on pub.dev. Use a git dependency pinned to a commit (after the tag: `ref: v1.0.0`):
+Not on pub.dev yet. Use a git dependency pinned to the tag (`ref: v1.1.0`) or to a commit:
 
 ```yaml
 dependencies:
@@ -401,6 +402,41 @@ func scene(_ scene: UIScene, continue userActivity: NSUserActivity) {
 ContentView().onOpenURL { SmartBee.handleDeepLink($0) }
 ```
 
+## Install attribution (SDK 1.2+)
+
+A tracking link (`https://c.cdnsb.net/l/{slug}`, created in the “Tracking links” section of the admin panel, `https://c.cdnsb.net/admin`) records the click and sends the visitor on: Android to Google Play with a `referrer` parameter, iOS to the App Store, everyone else to the link's fallback URL with the campaign parameters appended as query parameters. At the first launch the SDK reads what the platform gives it and sends it with `AppInstall`; the server links the install to the click and tells the app which deep link the click carried ([`spec/PROTOCOL.md`](spec/PROTOCOL.md), section 10). Nothing here is required for ordinary event collection: a key without tracking links, and an app without the library below, behave exactly as before.
+
+- **Android: Play Install Referrer (optional library).** The SDK does not bring Google's library in. Add it to the app and the SDK calls it by reflection; when it is missing nothing is read and nothing breaks. No permission is needed, and the SDK ships the R8 / ProGuard rules that keep the library's API names.
+
+  ```kotlin
+  implementation("com.android.installreferrer:installreferrer:2.2")
+  ```
+
+  Only at the first launch (the one that sends `AppInstall`) and only once per install, the SDK reads the referrer on a background thread (at most 5 seconds) and sends it with `AppInstall`: `referrer` (cleaned by the query-string rules of section 6.1: `utm_*` and `sb_click` are kept, platform click IDs only with ads consent), `referrer_click_at` and `referrer_install_at`, `referrer_source: "play"` and, when the referrer carries the link's `sb_click`, `click_id`. For an organic install, an install from another store or without the library these properties are absent and `AppInstall` is sent as before. In Flutter and React Native the Gradle line goes into the app's `android/app/build.gradle`; the packages already carry the native SDKs.
+- **iOS: Apple Search Ads token.** Nothing to add: no `Info.plist` entry, no permission, no prompt. On iOS 14.3 and later the SDK asks AdServices for the attribution token at the first launch (off the main thread, at most 5 seconds) and sends it as `ads_token`; the server resolves it with Apple. The token follows **ads consent**, not the ATT permission: it is read and sent only while ads consent is given, and a token still waiting in the queue is removed when that consent is withdrawn. In the simulator and on older iOS the property is absent.
+- **Matching.** The server records every install with its method: `referrer` (the `click_id` of the referrer names a click of the same key at most 90 days old; exact), `probabilistic` (iOS, and Android without a referrer: the most recent click within 24 hours from the same IP address and a compatible device; it can be wrong and is labelled as such everywhere) or `none`. The campaign of the matched click becomes the stored first-touch campaign (90 days) when none is stored yet, and is used when that `AppInstall` is forwarded to the advertising platforms. A resent `AppInstall` does not create a second install. The panel shows clicks and installs of the last 7 days per link and the method (`referrer` / `probabilistic` / `none`) of every install.
+- **Deferred deep link.** When the click carried a deep link (the link's default or its `dl` parameter), the response to `AppInstall` returns it together with the method, and the SDK hands it to the app through `onDeferredDeepLink`: once per install, on the main thread; a listener registered after the response arrived is called immediately; the value is deleted after delivery and is never delivered twice, not after a restart, `reset()` or a consent change either. The SDK does not open the link and does not validate it beyond length (8192) and the URL rules of 6.1. Passing `null` / `nil` removes the listener. Flutter and React Native expose the same callback as `SmartBee.onDeferredDeepLink` from version 1.2 of the packages.
+
+  ```kotlin
+  SmartBee.onDeferredDeepLink { deepLink, method ->
+      // deepLink: "/promo/summer", "https://shop.az/promo/summer" or "myapp://promo/summer"
+      // method: "referrer" (deterministic) or "probabilistic" (a guess)
+      if (method == "referrer") router.open(deepLink)
+  }
+  ```
+
+  ```java
+  SmartBee.setDeferredDeepLinkListener((deepLink, method) -> router.open(deepLink));
+  ```
+
+  ```swift
+  // After initialize, for example in application(_:didFinishLaunchingWithOptions:)
+  SmartBee.onDeferredDeepLink { url, method in
+      if method == "referrer" { Router.shared.open(url) }
+  }
+  ```
+- **Consent.** UTM parameters and the collector's own `sb_click` are kept with analytics consent. The platform click IDs and the Apple token only with ads consent: when it is withdrawn they are removed from the queued `AppInstall` and from the stored deep link as well. Without analytics consent nothing is read or sent; when consent is given later, `AppInstall` is evaluated then. A click holds the IP address for 7 days and the rest of its data for 90 days, and is never joined to a person: the match produces a campaign, not an identity.
+
 ## Consent
 
 Two independent purposes. The choice is stored on the device.
@@ -472,7 +508,7 @@ Sent without any code. Each group can be switched off remotely. Do not send them
 | `ContactClick` | phone, email or WhatsApp link (the number or address is not sent) | yes | — | — | — | — |
 | `OutboundClick` | link to another domain | yes | — | — | — | — |
 | `SessionStart` | new session (after 30 minutes of inactivity) | yes | yes | yes | yes | yes |
-| `AppInstall` | first launch | — | yes | yes | yes | yes |
+| `AppInstall` | first launch; SDK 1.2+: with the Play install referrer on Android and the Apple Search Ads token on iOS, see [Install attribution](#install-attribution-sdk-12) | — | yes | yes | yes | yes |
 | `AppUpdate` | first launch after a version change | — | yes | yes | yes | yes |
 | `AppOpen` | app comes to the foreground | — | yes | yes | yes | yes |
 | `ScreenView` | screen change | — | yes | manual | manual | manual |
@@ -628,15 +664,15 @@ Sending the same event twice is safe: the server stores it once. The normative t
 - The SDKs follow semantic versioning. **Within 1.x the public API is stable**: methods are not removed and do not change meaning.
 - The protocol and API documents in [`spec/`](spec/) are frozen with SDK 1.0.0: only new, optional fields may be added.
 - The server accepts every released SDK version of the `/v1` protocol, so apps that are never updated keep working.
-- From its tag onward a released version is immutable: the same version number never gets different bytes. `1.0.0` is not tagged yet (see the availability note at the top), so until the `v1.0.0` tag exists its pre-release artifacts may be rebuilt.
+- From its tag onward a released version is immutable: the same version number never gets different bytes. `v1.1.0` is the first tag; `1.0.0` was a pre-release build and should not be pinned.
 - App stores do not allow downloading code at run time, so SDK code itself changes only with a new app build. Everything listed under [Remote configuration](#remote-configuration) changes without one, and a faulty event or the whole collection can be switched off remotely at once.
 
 The web tracker is served from the server, so websites receive updates without any change on their side. Only the snippet is frozen.
 
 ### Staying up to date
 
-- **Exact version (recommended).** Pin `1.0.0` (once the `v1.0.0` tag exists; before that, pin a commit), commit the lock / verification files (`gradle/verification-metadata.xml`, `Package.resolved`, `pubspec.lock`, `package-lock.json`) and let Dependabot or Renovate open a pull request when a new SDK version is released.
-- **Version range.** `1.+` in Gradle, `from: "1.0.0"` in Swift Package Manager, and, once the packages are on those registries, `^1.0.0` in npm and pub pick up new 1.x releases without a change to the build file. Gradle caches a resolved dynamic version for 24 hours (`--refresh-dependencies` checks right away); Swift Package Manager stays on the version in `Package.resolved` until **File → Packages → Update to Latest Package Versions** or `swift package update`.
+- **Exact version (recommended).** Pin `1.1.0`, commit the lock / verification files (`gradle/verification-metadata.xml`, `Package.resolved`, `pubspec.lock`, `package-lock.json`) and let Dependabot or Renovate open a pull request when a new SDK version is released.
+- **Version range.** `1.+` in Gradle, `from: "1.1.0"` in Swift Package Manager, and, once the packages are on those registries, `^1.1.0` in npm and pub pick up new 1.x releases without a change to the build file. Gradle caches a resolved dynamic version for 24 hours (`--refresh-dependencies` checks right away); Swift Package Manager stays on the version in `Package.resolved` until **File → Packages → Update to Latest Package Versions** or `swift package update`.
 - **The SDK tells you.** In debug mode the mobile SDKs log a one-time notice when a newer version has been released (see [Debugging](#debugging) for where the logs appear). Behaviour does not change.
 
 ## Debugging
@@ -709,12 +745,12 @@ This repository is published from an internal source repository. Issues are welc
 | Platform | Version | Verification |
 |---|---|---|
 | Web | 1.0.0 | unit tests in the source repository; verified live in Chrome. Safari and Firefox not yet verified. The source is not published here. |
-| Android | 1.0.0 | unit tests on CI (JVM + Robolectric); the Maven publication builds on CI. Not yet verified on a physical device. |
-| iOS | 1.0.0 | unit tests on CI (macOS); builds for iOS. Not yet verified on a physical device. |
-| Flutter | 1.0.0 | Dart unit tests; an Android app using the plugin builds on CI; the iOS plugin is type-checked against stubs only. |
-| React Native | 1.0.0 | JS unit tests; the Android bridge builds on CI; the iOS bridge is type-checked against stubs only. Classic native module: no TurboModule spec yet. |
+| Android | 1.1.0 | unit tests on CI (JVM + Robolectric); the Maven publication builds on CI. Not yet verified on a physical device. |
+| iOS | 1.1.0 | unit tests on CI (macOS); builds for iOS. Not yet verified on a physical device. |
+| Flutter | 1.1.0 | Dart unit tests; an Android app using the plugin builds on CI; the iOS plugin is type-checked against stubs only. |
+| React Native | 1.1.0 | JS unit tests; the Android bridge builds on CI; the iOS bridge is type-checked against stubs only. Classic native module: no TurboModule spec yet. |
 
-The `v1.0.0` tag has not been published yet (see the availability note at the top). Test the integration in your own app before shipping.
+`v1.1.0` is the first tagged release. Test the integration in your own app before shipping.
 
 ## Security
 

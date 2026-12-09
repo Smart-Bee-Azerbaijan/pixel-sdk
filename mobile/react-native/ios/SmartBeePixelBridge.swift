@@ -1,16 +1,52 @@
 import Foundation
 import React
 
-/// Forwards JavaScript calls to the native SDK. It holds no logic of its own.
+/// Forwards JavaScript calls to the native SDK. It holds no logic of its own. An `RCTEventEmitter`, so that the deferred
+/// deep link of an install can be sent to JavaScript as an event.
 @objc(SmartBeePixel)
-final class SmartBeePixelBridge: NSObject {
+final class SmartBeePixelBridge: RCTEventEmitter {
+    /// The event that carries the deferred deep link to JavaScript as `{ deepLink, method }` (the same name in src/api.js).
+    static let deferredDeepLinkEvent = "SmartBeeDeferredDeepLink"
+
     // Process-wide on purpose: a JavaScript reload creates a new bridge instance, but must not report the launch link again.
     private static let stateLock = NSLock()
     private static var debugEnabled = false
     private static var lastInitialLink: String?
 
-    @objc static func requiresMainQueueSetup() -> Bool {
+    // The deferred deep link (spec/PROTOCOL.md 10.5), process-wide: the native SDK hands it out once, so the bridge keeps
+    // it until JavaScript can take it. The event needs a subscribed JavaScript listener (`listening`, per instance);
+    // otherwise (also after a JavaScript reload) the link waits for getPendingDeferredDeepLink.
+    private static var linkWatched = false
+    private static var pendingLink: (deepLink: String, method: String)?
+    /// The newest bridge instance (a JavaScript reload creates a new one).
+    private static weak var current: SmartBeePixelBridge?
+    /// JavaScript has subscribed to the event on this instance (`startObserving` / `stopObserving`); read under `stateLock`.
+    private var listening = false
+
+    override init() {
+        super.init()
+        SmartBeePixelBridge.watchDeferredDeepLink(self)
+    }
+
+    @objc override static func requiresMainQueueSetup() -> Bool {
         return false
+    }
+
+    override func supportedEvents() -> [String]! {
+        return [SmartBeePixelBridge.deferredDeepLinkEvent]
+    }
+
+    /// `RCTEventEmitter` calls these when the first JavaScript listener subscribes and when the last one leaves.
+    override func startObserving() {
+        SmartBeePixelBridge.stateLock.lock()
+        listening = true
+        SmartBeePixelBridge.stateLock.unlock()
+    }
+
+    override func stopObserving() {
+        SmartBeePixelBridge.stateLock.lock()
+        listening = false
+        SmartBeePixelBridge.stateLock.unlock()
     }
 
     private static func isDebug() -> Bool {
@@ -43,6 +79,30 @@ final class SmartBeePixelBridge: NSObject {
         } else if isDebug() {
             NSLog("[SmartBee] React Native bridge: the deep link is not a valid URL, ignored")
         }
+    }
+
+    /// Remembers the newest bridge instance and registers with the SDK once per process.
+    private static func watchDeferredDeepLink(_ bridge: SmartBeePixelBridge) {
+        stateLock.lock()
+        current = bridge
+        let register = !linkWatched
+        linkWatched = true
+        stateLock.unlock()
+        // Before SmartBee.initialize the registration waits in the SDK; the SDK calls back at most once per install, on the main thread.
+        if register {
+            SmartBee.onDeferredDeepLink { deepLink, method in
+                SmartBeePixelBridge.deliverDeferredDeepLink(deepLink, method: method)
+            }
+        }
+    }
+
+    /// Sends the event when JavaScript is subscribed; otherwise the link waits for `getPendingDeferredDeepLink`.
+    private static func deliverDeferredDeepLink(_ deepLink: String, method: String) {
+        stateLock.lock()
+        let target: SmartBeePixelBridge? = current?.listening == true ? current : nil
+        if target == nil { pendingLink = (deepLink, method) }
+        stateLock.unlock()
+        target?.sendEvent(withName: SmartBeePixelBridge.deferredDeepLinkEvent, body: ["deepLink": deepLink, "method": method])
     }
 
     @objc(start:options:)
@@ -120,5 +180,21 @@ final class SmartBeePixelBridge: NSObject {
     @objc(getAnonymousId:rejecter:)
     func getAnonymousId(_ resolve: RCTPromiseResolveBlock, rejecter reject: RCTPromiseRejectBlock) {
         resolve(SmartBee.anonymousId)
+    }
+
+    /// The deferred deep link that the native SDK delivered while no JavaScript listener was subscribed (before the
+    /// first `onDeferredDeepLink` call, or before a JavaScript reload): `{ deepLink, method }`, answered once, else null.
+    /// JavaScript subscribes first and asks right after, on the same module queue, so nothing falls between the two.
+    @objc(getPendingDeferredDeepLink:rejecter:)
+    func getPendingDeferredDeepLink(_ resolve: RCTPromiseResolveBlock, rejecter reject: RCTPromiseRejectBlock) {
+        SmartBeePixelBridge.stateLock.lock()
+        let link = SmartBeePixelBridge.pendingLink
+        SmartBeePixelBridge.pendingLink = nil
+        SmartBeePixelBridge.stateLock.unlock()
+        if let link = link {
+            resolve(["deepLink": link.deepLink, "method": link.method])
+        } else {
+            resolve(nil)
+        }
     }
 }
