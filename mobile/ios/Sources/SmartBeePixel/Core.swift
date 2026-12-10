@@ -79,8 +79,8 @@ final class Core {
         /// SKAdNetwork konversiya dəyəri (PROTOCOL.md 11.3): keçirilmiş son incə dəyər, keçirilmiş ən yüksək kobud pillə
         /// (`ConversionSchema.tiers` indeksi), sxemin sayğacları (JSON: ad → say), «nə isə keçirilib» nişanı,
         /// `lock_after` kilidinin nişanı və ilk açılışın vaxtı (35 günlük pəncərənin başlanğıcı). Quraşdırmaya aiddirlər
-        /// və heç kimi tanıtmır: `reset` və razılığın dəyişməsi onlara toxunmur. İlk açılışın vaxtı razılıqdan asılı
-        /// olmayaraq yazılır (`install_method` kimi); qalanı diskə yalnız analitika razılığı ilə düşür.
+        /// və heç kimi tanıtmır: `reset` və razılığın dəyişməsi onlara toxunmur. İlk açılışın vaxtı razılıq qərarı məlum
+        /// olan kimi — qərar nə olsa da — yazılır (`install_method` kimi); qalanı diskə yalnız analitika razılığı ilə düşür.
         static let skanFine = "skan_fine"
         static let skanCoarse = "skan_coarse"
         static let skanCounters = "skan_counters"
@@ -215,6 +215,10 @@ final class Core {
     private var conversion = ConversionState()
     /// Vəziyyət dəyişib, amma analitika razılığı olmadığından (və ya hələ məlum olmadığından) diskə yazılmayıb.
     private var conversionUnsaved = false
+    /// Bu quraşdırmada SDK-nın ilk açılışının vaxtı: diskdəki nişan, yoxdursa bu prosesdə `start`-ın anı. Nişan razılıq
+    /// qərarı məlum olan kimi yazılır (`persistFirstLaunch`); ona qədər yalnız yaddaşdadır — ilk konfiq cavabına qədər
+    /// diskə heç nə yazılmır (PROTOCOL.md 7).
+    private var firstSeenAt: Int64 = 0
     /// SKAdNetwork çağırışını edən; testlərdə saxta tətbiq.
     private let caller: ConversionCaller
 
@@ -290,11 +294,13 @@ final class Core {
         config = cached ?? RemoteConfig.standard
         haveConfig = cached != nil
         conversion = loadConversion()
-        // İlk açılışın vaxtı — SKAdNetwork sxeminin 35 günlük pəncərəsinin başlanğıcı (PROTOCOL.md 11.3) — razılıqdan
-        // asılı olmayaraq yazılır: heç kimi tanıtmır (`install_method` kimi quraşdırmanındır) və pəncərə əsl ilk açılışdan
-        // sayılmalıdır, razılıq (və onunla AppInstall) sonra gəlsə də: sistemin pəncərələri elə o gün başlayır. SDK köhnə
-        // versiyadan yenilənibsə bu SDK-nın ilk açılışı götürülür (daha erkən an məlum deyil).
-        if conversionFirstLaunch() == nil { disk.put(Keys.skanFirstAt, String(env.now())) }
+        // İlk açılışın vaxtı — SKAdNetwork sxeminin 35 günlük pəncərəsinin başlanğıcı (PROTOCOL.md 11.3). Heç kimi tanıtmır
+        // (`install_method` kimi quraşdırmanındır) və pəncərə əsl ilk açılışdan sayılmalıdır, razılıq (və onunla AppInstall)
+        // sonra gəlsə də: sistemin pəncərələri elə o gün başlayır. Ona görə razılıq qərarı məlum olan kimi — qərar nə olsa
+        // da — diskə yazılır (aşağıda və `applyConsent`-də); qərar hələ yoxdursa (ilk konfiq cavabı gözlənir) yaddaşda
+        // qalır, çünki o ana qədər diskə heç nə yazılmır. SDK köhnə versiyadan yenilənibsə bu SDK-nın ilk açılışı götürülür
+        // (daha erkən an məlum deyil).
+        firstSeenAt = conversionFirstLaunch() ?? env.now()
         keyOffAt = disk.get(Keys.keyOffAt).flatMap { Int64($0) } ?? 0
         keyOff = keyOffAt != 0
         if let saved = disk.get(Keys.consent) {
@@ -328,6 +334,7 @@ final class Core {
             pending = layer
             store = layer
         }
+        persistFirstLaunch()
         if analytics {
             if let saved = store.get(Keys.anon), Util.isValidId(saved) {
                 anonId = saved
@@ -482,6 +489,7 @@ final class Core {
     /// `analytics` dəyəri dəyişə biləcək hər yerdən sonra çağırılır (razılıq artıq məlumdur).
     private func applyConsent(was: Bool) {
         undecided = false
+        persistFirstLaunch()
         if !analytics {
             forget()
             return
@@ -907,21 +915,28 @@ final class Core {
         }
     }
 
-    /// İlk açılışın saxlanmış vaxtı (`start` yazır); yoxdursa və ya pozulubsa nil.
+    /// İlk açılışın diskdəki nişanı (`persistFirstLaunch` yazır); yoxdursa və ya pozulubsa nil.
     private func conversionFirstLaunch() -> Int64? {
         guard let first = disk.get(Keys.skanFirstAt).flatMap({ Int64($0) }), first > 0 else { return nil }
         return first
     }
 
+    /// İlk açılışın vaxtını diskə yazır — razılıq qərarı məlum olandan sonra, qərar nə olsa da: dəyər heç kimi tanıtmır,
+    /// quraşdırmanındır və razılıq seçimindən başqa razılıqsız saxlanan tək dəyərdir (PROTOCOL.md 11.3). Qərar hələ
+    /// yoxdursa və ya nişan artıq varsa heç nə etmir. Birbaşa diskə gedir, gözləyən qata yox. Nişan sonradan pozulubsa
+    /// `start`-da oxunmuş (və ya bu prosesdə görülən ilk) an yenidən yazılır.
+    private func persistFirstLaunch() {
+        guard !undecided, firstSeenAt > 0, conversionFirstLaunch() == nil else { return }
+        disk.put(Keys.skanFirstAt, String(firstSeenAt))
+    }
+
     /// Sxem ilk açılışdan 35 gün sonraya qədər qiymətləndirilir (SKAdNetwork 4-ün son pəncərəsinin sonu; bax `start`).
-    /// Nişan sonradan pozulubsa indidən sayılır. Saat geri çəkilibsə pəncərə vaxtından əvvəl bağlanmır.
+    /// Saat geri çəkilibsə pəncərə vaxtından əvvəl bağlanmır.
     private func conversionWindowOpen() -> Bool {
         let now = env.now()
-        var first = conversionFirstLaunch() ?? 0
-        if first <= 0 {
-            first = now
-            disk.put(Keys.skanFirstAt, String(first))
-        }
+        if firstSeenAt <= 0 { firstSeenAt = now }
+        persistFirstLaunch()
+        let first = conversionFirstLaunch() ?? firstSeenAt
         let age = now.subtractingReportingOverflow(first)
         return !age.overflow && age.partialValue <= Core.conversionWindowMs
     }

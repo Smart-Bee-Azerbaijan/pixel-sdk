@@ -742,7 +742,8 @@ final class AuditFixesTests: XCTestCase {
             XCTAssertEqual(rig.transport.configCalls, 0)
             XCTAssertEqual(rig.transport.attempts, 0)
             XCTAssertEqual(rig.env.adCalls, 0, "ATT vəziyyəti və IDFA oxunmur")
-            XCTAssertTrue(rig.store.map.keys.filter { $0 != Core.Keys.consent }.isEmpty, "\(rig.store.map)")
+            // Razılıq seçimindən başqa yalnız ilk açılışın vaxtı yazılır (heç kimi tanıtmır, PROTOCOL.md 11.3).
+            XCTAssertTrue(rig.store.map.keys.filter { $0 != Core.Keys.consent && $0 != Core.Keys.skanFirstAt }.isEmpty, "\(rig.store.map)")
 
             // Razılıq veriləndə konfiq dərhal alınır.
             rig.transport.configBody = "{\"enabled\":true}"

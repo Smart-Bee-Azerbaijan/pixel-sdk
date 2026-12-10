@@ -10,7 +10,7 @@ private final class ConversionStore: Store {
     func get(_ key: String) -> String? { return map[key] }
     func put(_ key: String, _ value: String) { map[key] = value }
     func remove(_ key: String) { map[key] = nil }
-    /// Diskdəki `skan_*` açarları (ilk açılışın vaxtı istisna: o, AppInstall ilə birlikdə yazılır).
+    /// Diskdəki `skan_*` açarları (ilk açılışın vaxtı istisna: o, razılıq qərarı məlum olan kimi yazılır).
     var conversionKeys: Set<String> { return Set(map.keys.filter { $0.hasPrefix("skan_") && $0 != Core.Keys.skanFirstAt }) }
 }
 

@@ -692,8 +692,9 @@ final class VerificationFixesTests: XCTestCase {
         XCTAssertEqual(rig.queue.count, 0)
         XCTAssertEqual(rig.transport.attempts, 0)
         XCTAssertEqual(rig.transport.configCalls, 0, "rədd edilmiş sayılır: şəbəkəyə çıxılmır")
-        // Yalnız «oxunmur» qeydi saxlanır ki, növbəti açılışda da rədd sayılsın.
-        XCTAssertEqual(rig.store.map, [Core.Keys.consent: Core.consentUnreadable])
+        // Yalnız «oxunmur» qeydi saxlanır ki, növbəti açılışda da rədd sayılsın (və onunla ilk açılışın vaxtı, 11.3).
+        XCTAssertEqual(rig.store.map[Core.Keys.consent], Core.consentUnreadable)
+        XCTAssertEqual(Set(rig.store.map.keys), [Core.Keys.consent, Core.Keys.skanFirstAt])
 
         // `setConsent` razılığı yenidən bildirir.
         core.setConsent(analytics: true, ads: true)

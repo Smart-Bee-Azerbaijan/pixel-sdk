@@ -45,9 +45,18 @@ android {
     }
 }
 
+// Robolectric başqa halda android-all jar-larını test vaxtı Maven Central-dan özü, təkrarsız yükləyir: bir şəbəkə xətası
+// bütün testləri yıxır (CI-da belə oldu). Jar-lar Gradle asılılığı kimi alınır (keş, təkrar) və Robolectric offline
+// rejimdə onlardan oxuyur. Versiyalar Robolectric 4.14.1-in SDK 34 və 35 üçün istədikləridir. Eyni modulun iki
+// versiyası bir konfiqurasiyada Gradle-ın konflikt həlli ilə tək versiyaya çevrilir, ona görə hər versiya ayrı alınır.
+val robolectricJars34: Configuration by configurations.creating
+val robolectricJars35: Configuration by configurations.creating
+
 // SDK-nın iş vaxtı asılılığı yoxdur: yalnız Android platforması və Kotlin stdlib.
 // Plaginin öz (2.x) stdlib-i əlavə olunmur (gradle.properties); dərc olunan POM-da 1.9 versiyası göstərilir.
 dependencies {
+    robolectricJars34("org.robolectric:android-all-instrumented:14-robolectric-10818077-i7")
+    robolectricJars35("org.robolectric:android-all-instrumented:15-robolectric-12650502-i7")
     api("org.jetbrains.kotlin:kotlin-stdlib:1.9.25")
     testImplementation("junit:junit:4.13.2")
     // Android-in org.json sinifləri JVM testlərində boşdur; real tətbiq işlədilir.
@@ -58,7 +67,16 @@ dependencies {
     testImplementation("androidx.test:core:1.6.1")
 }
 
+val robolectricDir = layout.buildDirectory.dir("robolectric")
+val fetchRobolectricJars by tasks.registering(Sync::class) {
+    from(robolectricJars34, robolectricJars35)
+    into(robolectricDir)
+}
+
 tasks.withType<Test>().configureEach {
+    dependsOn(fetchRobolectricJars)
+    systemProperty("robolectric.offline", "true")
+    systemProperty("robolectric.dependency.dir", robolectricDir.get().asFile.absolutePath)
     // Testlər topluları ortaq spesifikasiyanın sxemi və vektorları ilə yoxlayır.
     systemProperty("spec.dir", rootProject.file("../../spec").absolutePath)
     // Sxem və ya ortaq vektorlar dəyişəndə testlər yenidən işləməlidir (yoxsa Gradle nəticəni UP-TO-DATE sayar).

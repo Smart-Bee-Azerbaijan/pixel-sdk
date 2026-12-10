@@ -1173,7 +1173,8 @@ final class CoreTests: XCTestCase {
         b.flush(force: true)
         XCTAssertEqual(denied.queue.count, 0)
         XCTAssertEqual(denied.transport.raw.count, 0)
-        XCTAssertEqual(denied.store.map, [Core.Keys.consent: "00"])
+        // Rədd qərarı ilə birlikdə ilk açılışın vaxtı da yazılır (heç kimi tanıtmır, PROTOCOL.md 11.3); başqa heç nə.
+        XCTAssertEqual(denied.store.map, [Core.Keys.consent: "00", Core.Keys.skanFirstAt: String(denied.env.time)])
     }
 
     func testInitConsentOptionSkipsTheWaitOnFirstLaunch() {
