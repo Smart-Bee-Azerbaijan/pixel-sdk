@@ -536,7 +536,7 @@ The **installing device** sends the advertised app's developer a copy of the win
 | `attribution-signature` | all | string, base64, at most 512 characters | not stored; see `signature_valid` |
 | `redownload` | all | boolean | `redownload` |
 | `source-app-id` | all | integer: the publisher app's App Store id | `source_app_id` |
-| `source-domain` | 4.0 | string, at most 253 characters: the publisher web site | `source_domain` |
+| `source-domain` | 4.0 | string of 1–253 characters (an empty string is stored as no value): the publisher web site | `source_domain` |
 | `fidelity-type` | 2.2+ | `0` (view-through) or `1` (StoreKit-rendered ad) | `fidelity_type` |
 | `did-win` | 3.0+ | boolean (the copy sent to the developer is of the winning postback, so normally `true`) | `did_win` |
 | `conversion-value` | 2.0+ | integer 0–63; absent when Apple's privacy threshold is not met; in 4.0 only in the first postback | `conversion_value` |
@@ -560,7 +560,7 @@ The **installing device** sends the advertised app's developer a copy of the win
 
 - Any other method on the path answers `404 not_found`. Every response carries `Cache-Control: no-store` and no CORS header.
 - **Rate limits.** Two buckets, separate from the `/v1/` budgets, the link budget and the key budgets (a flood of forged postbacks does not push the key's events or script into `429`, and the key's traffic does not delay postbacks): `skan:` per sender address (the `ip_key` rule of 10.4: the IPv4 address, the IPv6 /64 prefix; 600 postbacks per minute, `rateSkanPerMin`) and `skan:all` for the endpoint as a whole (3 000 postbacks per minute, `rateSkanGlobalPerMin`). A full bucket answers `429 rate_limited` with `Retry-After: 60`; the device retries later. The address is used for the bucket only and transiently: it is not stored with the postback and not written to any log line. There is no per-key budget (the key is known only after the body is read). The global bucket is the ceiling of what the collector stores per minute from the whole world; a legitimate deployment produces a few postbacks per minute, and the operator raises the ceiling when the counters show `rate_limited` on honest traffic.
-- **Logging.** The endpoint writes no per-postback log line. Once a minute, when there was traffic, it writes one aggregate line with counters: `received`, `stored`, `duplicate`, `replaced`, `conflict`, `rejected` (by field name), `invalid_signature`, `unknown_version`, `unverified_capped`, `unassigned_unverified`, `unassigned_evicted`, `rate_limited`, `too_large`. No address, no `transaction-id`, no `app-id` and no `ad-network-id` of an individual postback appears in the log; the admin panel (11.2) is where the detail is.
+- **Logging.** The endpoint writes no per-postback log line. Once a minute, when there was traffic, it writes one aggregate line with counters: `received`, `stored`, `duplicate`, `replaced`, `conflict`, `rejected` (by field name), `invalid_signature`, `unknown_version`, `unverified_capped`, `unassigned_unverified`, `unassigned_evicted`, `rate_limited`, `too_large`, `bad_body` (empty body or malformed JSON), `unavailable` (answers `503`); `rejected` also counts `storage` for a row the database refused. No address, no `transaction-id`, no `app-id` and no `ad-network-id` of an individual postback appears in the log; the admin panel (11.2) is where the detail is.
 
 #### Signature
 
@@ -594,7 +594,7 @@ The **installing device** sends the advertised app's developer a copy of the win
 
 #### Storage and retention
 
-- Table `skan_postbacks`, one row per postback: `transaction_id` (primary key), `source_key` (nullable; deleting the key deletes its postbacks), `received_at`, `version`, `ad_network_id`, `app_id`, `campaign`, `source_app_id`, `source_domain`, `fidelity_type`, `redownload`, `did_win`, `conversion_value`, `coarse_conversion_value`, `postback_sequence_index`, `country_code`, `signature_valid`, `conflict` (default `false`), `raw` (the body as received, at most 4 KB). No column holds an address.
+- Table `skan_postbacks`, one row per postback: `transaction_id` (primary key), `source_key` (nullable; deleting the key deletes its postbacks), `received_at`, `version`, `ad_network_id`, `app_id`, `campaign`, `source_app_id`, `source_domain`, `fidelity_type`, `redownload`, `did_win`, `conversion_value`, `coarse_conversion_value`, `postback_sequence_index`, `country_code`, `signature_valid`, `conflict` (default `false`), `raw` (the body as received — at most 4 KB on the wire; a number written in exponent form or longer than 15 characters is stored as an exponent-form string, because jsonb would otherwise expand `1e300` into 301 digits and inflate the row; the column refuses more than 8 KB). No column holds an address.
 - Retention: 365 days from `received_at` for verified assigned postbacks; 30 days for unverified ones (`signature_valid` `false` or `null`) and for unassigned ones (`prune_skan_postbacks`, run daily with `prune_clicks`).
 
 ### 11.2 Admin: postbacks
