@@ -477,6 +477,25 @@ public enum SmartBee {
         post(kind: kindListener) { $0.onDeferredDeepLink(wrapped) }
     }
 
+    /// Sets the SKAdNetwork conversion value of this install (PROTOCOL.md, section 11.3).
+    ///
+    /// `fine` is an integer 0–63; any other value makes the call do nothing (debug log). `coarse` is `"low"`,
+    /// `"medium"` or `"high"`, or `nil`; any other value counts as absent (debug log). `lockWindow` is applied on
+    /// iOS 16.1 and later and only together with a coarse value; in every other case it is ignored. The values are
+    /// passed to the OS as given: nothing is clamped and a lower fine value is not refused.
+    ///
+    /// Depending on the iOS version the SDK calls `updatePostbackConversionValue(_:coarseValue:lockWindow:completionHandler:)`
+    /// (16.1+; the two-argument form when `coarse` is `nil`), `updatePostbackConversionValue(_:completionHandler:)`
+    /// (15.4–16.0) or `updateConversionValue(_:)` (14.0–15.3); it does nothing below iOS 14 and on tvOS, watchOS,
+    /// visionOS and macOS without Catalyst. The first call, by this method or by the key's `skan` schema, registers the
+    /// app for SKAdNetwork attribution. The call does not depend on consent or on the ATT status: it reaches the OS
+    /// only, sends nothing to the server and creates no event. It runs on the SDK's queue and returns nothing; a call
+    /// made before `initialize` waits like other calls. The last fine value and the highest coarse tier are remembered
+    /// so that the configuration's schema never goes below them.
+    public static func updateConversionValue(_ fine: Int, coarse: String? = nil, lockWindow: Bool = false) {
+        post { $0.updateConversionValue(fine, coarse: coarse, lockWindow: lockWindow) }
+    }
+
     /// The current anonymous id, or `nil` when the SDK has not started, analytics consent is missing or not known yet.
     /// After `reset()` the new id is returned immediately; after consent is withdrawn `nil` is returned immediately
     /// and the id created by a later grant becomes available asynchronously.
@@ -624,7 +643,8 @@ public enum SmartBee {
             transport: URLSessionTransport(debug: options.debug),
             env: env,
             gate: consentGate,
-            mark: saved.mark
+            mark: saved.mark,
+            conversion: StoreKitConversionCaller()
         )
         created.start()
         if saved.mark != nil { applied(saved.generation) }

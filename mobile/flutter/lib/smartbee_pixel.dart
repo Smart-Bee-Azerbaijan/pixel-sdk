@@ -230,6 +230,18 @@ class SmartBee {
     return _invoke<void>('handleDeepLink', {'url': url});
   }
 
+  /// Sets the SKAdNetwork conversion value of this install (SDK 1.2+, spec/PROTOCOL.md 11.3).
+  ///
+  /// iOS only. [fine] is an integer 0–63 (any other value: the native SDK does nothing, with a debug log); [coarse] is
+  /// `'low'`, `'medium'` or `'high'` (any other value counts as absent); [lockWindow] (default `false`) is applied on
+  /// iOS 16.1+ and only together with a coarse value. The values are forwarded to the native SDK as they are (no
+  /// clamping; a lower fine value is not refused) and reach the OS only: nothing is sent to the server and no event is
+  /// created. The first call registers the app with SKAdNetwork. On Android the call does nothing. Completes at once;
+  /// it never throws.
+  static Future<void> updateConversionValue(int fine, {String? coarse, bool lockWindow = false}) {
+    return _invoke<void>('updateConversionValue', {'fine': fine, 'coarse': coarse, 'lockWindow': lockWindow});
+  }
+
   /// Registers the listener for the deferred deep link of an install that came from a tracking link
   /// (spec/PROTOCOL.md, section 10.5).
   ///

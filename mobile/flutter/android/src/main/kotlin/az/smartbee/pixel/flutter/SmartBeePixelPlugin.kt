@@ -50,6 +50,13 @@ class SmartBeePixelPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
 
     private fun MethodCall.bool(key: String, fallback: Boolean): Boolean = argument<Any?>(key) as? Boolean ?: fallback
 
+    /** A Dart `int` (an `Integer` or a `Long` on this side) as an `Int`, or -1 (an invalid conversion value) for anything else. */
+    private fun MethodCall.wholeNumber(key: String): Int = when (val value = argument<Any?>(key)) {
+        is Int -> value
+        is Long -> if (value in Int.MIN_VALUE.toLong()..Int.MAX_VALUE.toLong()) value.toInt() else -1
+        else -> -1
+    }
+
     override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
         try {
             when (call.method) {
@@ -113,6 +120,12 @@ class SmartBeePixelPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                 // In a wrapper the native SDK does not read the Activity intent: the Dart side forwards the link.
                 "handleDeepLink" -> {
                     SmartBee.handleDeepLink(call.text("url"))
+                    result.success(null)
+                }
+                // The SKAdNetwork conversion value (spec 11.3). SKAdNetwork exists on iOS only: the native SDK's method
+                // exists here and does nothing.
+                "updateConversionValue" -> {
+                    SmartBee.updateConversionValue(call.wholeNumber("fine"), call.text("coarse"), call.bool("lockWindow", false))
                     result.success(null)
                 }
                 "getAnonymousId" -> result.success(SmartBee.getAnonymousId())

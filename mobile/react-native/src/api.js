@@ -56,7 +56,9 @@ function createSmartBee(native, deps) {
   let linkListener = null;
   let linkSubscription = null;
   let bufferedLink = null;
-  let linkWarned = false;
+
+  /** Native methods that the linked native module lacks and that were already reported (see `outdated`). */
+  const outdatedWarned = new Set();
 
   /** A warning that must never break the app, even when the logger itself throws. */
   function say(message) {
@@ -82,6 +84,19 @@ function createSmartBee(native, deps) {
       );
     }
     return false;
+  }
+
+  /**
+   * `true` when the native module is linked but predates `method` (the JavaScript package was updated without
+   * rebuilding the app): one specific warning per method instead of the generic "not linked" one.
+   */
+  function outdated(method, what) {
+    if (!native || typeof native.start !== 'function' || typeof native[method] === 'function') return false;
+    if (!outdatedWarned.has(method)) {
+      outdatedWarned.add(method);
+      say(what + ' needs the native module of this package version; rebuild the app (run "pod install" for iOS).');
+    }
+    return true;
   }
 
   // A missing native module or a throwing native call never breaks the app.
@@ -187,15 +202,7 @@ function createSmartBee(native, deps) {
   /** Subscribes to the native event (once per registration) and fetches a link that arrived earlier. */
   function watchLink() {
     if (linkSubscription !== null) return;
-    if (native && typeof native.start === 'function' && typeof native.getPendingDeferredDeepLink !== 'function') {
-      // The JavaScript package was updated without rebuilding the app.
-      if (!linkWarned) {
-        linkWarned = true;
-        say('onDeferredDeepLink needs the native module of this package version; rebuild the app (run "pod install" for iOS).');
-      }
-      return;
-    }
-    if (!available('getPendingDeferredDeepLink')) return;
+    if (outdated('getPendingDeferredDeepLink', 'onDeferredDeepLink') || !available('getPendingDeferredDeepLink')) return;
     let subscription = null;
     try {
       const emitter = makeEmitter === null ? null : makeEmitter();
@@ -347,6 +354,30 @@ function createSmartBee(native, deps) {
       } catch (error) {
         debug('onDeferredDeepLink failed: ' + (error && error.message ? error.message : String(error)));
       }
+    },
+
+    /**
+     * Sets the SKAdNetwork conversion value of this install (spec 11.3): `fine` 0–63, `coarse` 'low' | 'medium' | 'high'
+     * or null, `lockWindow` false by default. iOS only: the values are forwarded to the native SDK as they are and judged
+     * there (this side only requires `fine` to be a finite number, so that it can cross the bridge); on Android the
+     * native method exists and does nothing. Resolves at once; never rejects.
+     */
+    updateConversionValue(fine, coarse, lockWindow) {
+      try {
+        if (typeof fine !== 'number' || !Number.isFinite(fine)) {
+          debug('updateConversionValue: fine must be a finite number; the call is ignored');
+          return Promise.resolve();
+        }
+        if (coarse !== undefined && coarse !== null && typeof coarse !== 'string') {
+          debug('updateConversionValue: coarse must be a string or null; it is treated as absent');
+        }
+        if (!outdated('updateConversionValue', 'updateConversionValue')) {
+          call('updateConversionValue', fine, typeof coarse === 'string' ? coarse : null, lockWindow === true);
+        }
+      } catch (error) {
+        debug('updateConversionValue failed: ' + (error && error.message ? error.message : String(error)));
+      }
+      return Promise.resolve();
     },
 
     /** The current anonymous id; null when the SDK has not started yet or analytics consent is missing. */

@@ -22,6 +22,9 @@ SmartBee.handleDeepLink(url)
 
 // The deferred deep link of an install that came from a tracking link (once, on the main thread; see below)
 SmartBee.onDeferredDeepLink { url, method in /* open url */ }
+
+// SKAdNetwork conversion value of this install (SDK 1.2+, iOS 14+; see below)
+SmartBee.updateConversionValue(20, coarse: "high", lockWindow: true)
 ```
 
 Full API: [../../spec/SDK-API.md](../../spec/SDK-API.md).
@@ -112,14 +115,52 @@ SmartBee.onDeferredDeepLink { url, method in
 }
 ```
 
+## SKAdNetwork conversion values (SDK 1.2+)
+
+[spec/PROTOCOL.md](../../spec/PROTOCOL.md), section 11.3. SKAdNetwork lets the advertised app attach a conversion value to the postback the installing device sends to the ad network and to the app's developer: a **fine** value 0–63 and, from SKAdNetwork 4, a **coarse** value `low` / `medium` / `high`. The SDK offers two ways to set it. Both reach Apple's SKAdNetwork on the device only: nothing is sent to the collector, no event is created, the wire format does not change, and a debug log line is the only trace on the device. Neither needs analytics or ads consent or the ATT permission. The collector learns the values only from the device's postback, aggregated and delayed.
+
+**The method.**
+
+```swift
+SmartBee.updateConversionValue(20)                                   // fine only
+SmartBee.updateConversionValue(20, coarse: "high")                   // fine and coarse (iOS 16.1+ passes both)
+SmartBee.updateConversionValue(20, coarse: "high", lockWindow: true) // and close the current window at once
+```
+
+- `fine` is an integer 0–63; any other value makes the call do nothing (debug log). `coarse` is `"low"`, `"medium"`, `"high"` or absent; any other value counts as absent (debug log). `lockWindow` defaults to `false` and is applied on iOS 16.1+ and only together with a coarse value (Apple's three-argument call); otherwise it is ignored.
+- The values are passed to the OS **as given**: the SDK does not clamp, does not raise and does not refuse a lower fine value (SKAdNetwork 3 ignores a decrease itself; SKAdNetwork 4 accepts it). It remembers the last fine value and the highest coarse tier it has passed, so that the schema below never goes below them.
+- Which API is called depends on the iOS version only: `SKAdNetwork.updatePostbackConversionValue(_:coarseValue:lockWindow:completionHandler:)` on 16.1+ (`updatePostbackConversionValue(_:completionHandler:)` when there is no coarse value), `updatePostbackConversionValue(_:completionHandler:)` on 15.4–16.0, `updateConversionValue(_:)` on 14.0–15.3, nothing below 14 and on tvOS, watchOS, visionOS and macOS without Catalyst. What the device does with it (which postback version, which windows) depends on the version the ad was signed with, which the app cannot see. The call runs on the SDK's queue, never on the main thread, and returns nothing; the OS's completion error is written to the debug log. `StoreKit` is imported by the SDK only when it is compiled for iOS; the app links nothing by hand.
+- A call made before `initialize` waits like other calls (the limit of 100). Android, and React Native / Flutter on Android: the method exists and does nothing.
+
+**Server-driven schema.** The key's configuration may carry a `skan` object (set in the admin panel), and the SDK then derives the values from the events it tracks, so the meaning of the value changes without an app update:
+
+```json
+"skan": {
+  "fine": [ { "event": "SignUp", "value": 5 }, { "event": "Purchase", "value": 20 }, { "event": "Purchase", "count": 3, "value": 40 } ],
+  "coarse": { "low": ["SignUp"], "medium": ["AddToCart"], "high": ["Purchase"] },
+  "lock_after": "Purchase"
+}
+```
+
+- `fine`: when an **accepted** event named `event` arrives and the event's counter then equals `count` exactly (`count` 1–100, default 1: the first occurrence), the fine value becomes `value`, unless a higher fine value has already been passed. Several entries for one event are allowed. `coarse`: an accepted event in a tier raises the coarse value to that tier (`low` < `medium` < `high`), unless a higher tier has already been passed. `lock_after`: the first time an accepted event with this name matches an entry, that update is passed with `lockWindow: true` (iOS 16.1+); the lock is passed at most once per installation, every later match is an ordinary match. Apple's lock needs a coarse value, so a match made before any coarse tier exists (none for that name, none passed earlier) does not use the lock up and passes nothing: the first match after a tier is reached locks.
+- An accepted event is one that passes the name check and `blocked_events` with analytics consent, automatic events included, **whether or not it is sampled out**: the conversion value is about this device, not about the sample. So the schema needs analytics consent to see events, but not ads consent or the ATT permission.
+- One accepted event is evaluated once, when it is accepted. All entries that match it are read; the highest fine value and the highest coarse tier win. A match that raises neither value passes nothing (except the first `lock_after` match, which passes the current values with the lock). One OS call per accepted event at most. The method and the schema share the remembered values: the schema only raises; a customer who needs a decreasing or non-monotonic scheme uses the method.
+- **Counters.** One counter per event name that appears in a `fine` entry, on disk. It is created at `0` when its name first appears in a schema the SDK has received (events accepted before that are not counted), incremented by every accepted event of that name while the name is in the schema, and deleted when a received schema no longer contains the name (a name that comes back later starts at `0` again). An entry fires only when the counter equals its `count` exactly, never above it: an entry with `count: 3` added when the counter is already `5` does not fire.
+- **When.** On iOS 14+, from the moment a configuration with `skan` is known until 35 days after the first launch (the end of the last SKAdNetwork 4 window). The first launch is the first start of the SDK on this installation, recorded whether or not consent is given, so the window is counted from the real install even when consent (and with it `AppInstall`) comes days later. After the 35 days the schema is not evaluated, the counters are not updated and a newly received schema neither creates nor deletes counters. For an installation that moved to SDK 1.2 from an older version the 35 days are counted from the first launch with this SDK.
+- **What is stored.** The last fine value, the highest coarse tier, the counters, the registration mark, the lock mark and the first-launch time are kept in the SDK's store under `skan_*` keys. They belong to the installation and identify nobody: `reset()` and consent changes do not clear them. The first-launch time is written at the first start regardless of consent (like the install method); the rest is written to disk only with analytics consent, and without it lives in memory and is written when consent is granted.
+
+**Registration caveat.** Apple validates an install for SKAdNetwork only for an app that calls one of these APIs: the first call registers the app for ad-network attribution (`registerAppForAdNetworkAttribution()` is deprecated and the SDK does not call it). When a configuration with `skan` is known and nothing has been passed yet (neither by the schema nor by the method), the SDK passes fine `0` without a coarse value once, so that the app registers, the SKAdNetwork 3 timer starts and the first window is used. **Without `skan` in the configuration and without a call of the method the SDK never calls SKAdNetwork**: the app never registers, the device sends no postback for it and the collector's postback endpoint yields nothing for that app. This is the default, and it is what an app that manages SKAdNetwork itself or through another SDK needs; do not add `skan` to the key of such an app.
+
+**`Info.plist`.** To receive the SKAdNetwork postbacks that installing devices send to the app's developer, set `NSAdvertisingAttributionReportEndpoint` to `https://cdnsb.net` in the app's `Info.plist`: the registrable domain of the collector's host, not `c.cdnsb.net` (Apple ignores subdomains; the device posts to `https://cdnsb.net/.well-known/skadnetwork/report-attribution/`, [spec/PROTOCOL.md](../../spec/PROTOCOL.md) 11.1). The SDK has no part in that delivery.
+
 ## Structure
 
 | File | Contents |
 |---|---|
 | `SmartBee.swift` | Public API, a single serial queue, the app lifecycle |
 | `Core.swift` | All the logic; does not depend on UIKit, verified with `swift test` on macOS |
-| `Internals.swift` | Protocols, remote configuration, sanitization and hash helpers |
-| `Platform.swift` | File storage and queue (excluded from backup), URLSession transport, device context |
+| `Internals.swift` | Protocols, remote configuration (including the `skan` schema), sanitization and hash helpers |
+| `Platform.swift` | File storage and queue (excluded from backup), URLSession transport, device context, the SKAdNetwork call |
 | `PrivacyInfo.xcprivacy` | Apple privacy manifest |
 
 ## Build and test

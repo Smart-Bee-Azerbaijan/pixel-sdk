@@ -397,7 +397,7 @@ test('the package entry is CommonJS, exposes default / named exports and reads V
   assert.equal(entry.default, entry.SmartBee);
   assert.equal(entry.VERSION, pkg.version);
   assert.equal(entry.SmartBee.sdkVersion, pkg.version);
-  for (const method of ['init', 'track', 'identify', 'screen', 'setConsent', 'reset', 'flush', 'handleDeepLink', 'getAnonymousId', 'onDeferredDeepLink']) {
+  for (const method of ['init', 'track', 'identify', 'screen', 'setConsent', 'reset', 'flush', 'handleDeepLink', 'getAnonymousId', 'onDeferredDeepLink', 'updateConversionValue']) {
     assert.equal(typeof entry.SmartBee[method], 'function', method);
   }
   // The version marker that mobile/release.mjs rewrites must match package.json.
@@ -439,11 +439,11 @@ test('the native files are in the package and the Swift bridge matches its Objec
     // "start:(NSString *)key options:(NSDictionary *)options" -> "start:options:"
     .map((line) => line.slice(prefix.length, line.lastIndexOf(')')).replace(/\([^)]*\)\s*\w+/g, '').replace(/\s+/g, ''))
     .sort();
-  assert.equal(objcSelectors.length, 11);
+  assert.equal(objcSelectors.length, 12);
   assert.deepEqual(objcSelectors, swiftSelectors);
   // Every native method the JavaScript side calls exists in both bridges.
   const kotlin = read('android/src/main/java/az/smartbee/pixel/reactnative/SmartBeePixelModule.kt');
-  for (const method of ['start', 'track', 'identify', 'screen', 'setConsent', 'reset', 'flush', 'handleDeepLink', 'handleInitialLink', 'getAnonymousId', 'getPendingDeferredDeepLink']) {
+  for (const method of ['start', 'track', 'identify', 'screen', 'setConsent', 'reset', 'flush', 'handleDeepLink', 'handleInitialLink', 'getAnonymousId', 'getPendingDeferredDeepLink', 'updateConversionValue']) {
     assert.match(kotlin, new RegExp('@ReactMethod\\s+fun ' + method + '\\('), 'Kotlin: ' + method);
     assert.ok(objcSelectors.some((selector) => selector === method || selector.startsWith(method + ':')), 'Objective-C: ' + method);
   }
@@ -663,4 +663,98 @@ test('deferred deep link: both native bridges register with the SDK, keep an ear
   assert.match(read('ios/SmartBeePixelBridge.m'), /RCT_EXTERN_MODULE\(SmartBeePixel, RCTEventEmitter\)/);
   assert.match(read('index.d.ts'), /onDeferredDeepLink\(listener: SmartBeeDeferredDeepLinkListener \| null\): void;/);
   assert.match(read('index.d.ts'), /export type SmartBeeAttributionMethod = 'referrer' \| 'probabilistic';/);
+});
+
+/** A native module with the conversion-value method (SDK 1.2+). */
+function withConversionValue(native) {
+  native.updateConversionValue = (...args) => { native.calls.push(['updateConversionValue', ...args]); };
+  return native;
+}
+
+test('updateConversionValue: the arguments are forwarded as given; missing optional ones become null / false', async () => {
+  const native = withConversionValue(fakeNative());
+  const warnings = [];
+  const sb = createSmartBee(native, { dev: true, warn: (m) => warnings.push(m) });
+  assert.equal(await sb.updateConversionValue(20, 'high', true), undefined);
+  await sb.updateConversionValue(0, 'low');
+  await sb.updateConversionValue(63, null, true);
+  await sb.updateConversionValue(5);
+  await sb.updateConversionValue(5, undefined, false);
+  // Not validated here: the native SDK judges the values (spec 11.3).
+  await sb.updateConversionValue(64, 'bogus', true);
+  await sb.updateConversionValue(-1, 'HIGH');
+  await sb.updateConversionValue(20.5);
+  assert.deepEqual(native.calls, [
+    ['updateConversionValue', 20, 'high', true],
+    ['updateConversionValue', 0, 'low', false],
+    ['updateConversionValue', 63, null, true],
+    ['updateConversionValue', 5, null, false],
+    ['updateConversionValue', 5, null, false],
+    ['updateConversionValue', 64, 'bogus', true],
+    ['updateConversionValue', -1, 'HIGH', false],
+    ['updateConversionValue', 20.5, null, false],
+  ]);
+  assert.deepEqual(warnings, []);
+  // Only the types are checked: coarse is a string or null, lockWindow a strict boolean.
+  await sb.updateConversionValue(1, 2, 1);
+  assert.deepEqual(native.calls[native.calls.length - 1], ['updateConversionValue', 1, null, false]);
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /coarse must be a string or null/);
+});
+
+test('updateConversionValue: a fine value that is not a finite number is ignored with a development warning; nothing ever throws or rejects', async () => {
+  const native = withConversionValue(fakeNative());
+  const warnings = [];
+  const sb = createSmartBee(native, { dev: true, warn: (m) => warnings.push(m) });
+  const bad = ['20', NaN, Infinity, -Infinity, null, undefined, {}, true];
+  for (const fine of bad) {
+    const result = sb.updateConversionValue(fine, 'high', true);
+    assert.ok(result instanceof Promise, String(fine));
+    assert.equal(await result, undefined);
+  }
+  assert.equal(native.calls.length, 0);
+  assert.equal(warnings.length, bad.length);
+  assert.match(warnings[0], /fine must be a finite number/);
+  // In a production build the mistake is silent.
+  const quiet = [];
+  await createSmartBee(withConversionValue(fakeNative()), { warn: (m) => quiet.push(m) }).updateConversionValue('20');
+  assert.deepEqual(quiet, []);
+
+  // A throwing native method.
+  native.updateConversionValue = () => { throw new Error('native crash'); };
+  assert.equal(await sb.updateConversionValue(1), undefined);
+  assert.ok(warnings.some((m) => m.includes('native crash')));
+  // An app whose native build predates the method: a specific warning, once; no call.
+  const old = [];
+  const stale = fakeNative();
+  const outdated = createSmartBee(stale, { warn: (m) => old.push(m) });
+  await outdated.updateConversionValue(1);
+  await outdated.updateConversionValue(2, 'low', true);
+  assert.equal(old.length, 1);
+  assert.match(old[0], /updateConversionValue needs the native module of this package version.*rebuild the app/);
+  assert.equal(stale.calls.length, 0);
+  // No native module at all: the one generic warning.
+  const none = [];
+  const unlinked = createSmartBee(null, { warn: (m) => none.push(m) });
+  assert.equal(await unlinked.updateConversionValue(1), undefined);
+  await unlinked.updateConversionValue(2);
+  assert.equal(none.length, 1);
+  assert.match(none[0], /not linked/);
+});
+
+test('conversion value: both native bridges forward the call to the native SDK; the type declarations name the coarse tiers', () => {
+  const kotlin = read('android/src/main/java/az/smartbee/pixel/reactnative/SmartBeePixelModule.kt');
+  assert.match(kotlin, /@ReactMethod\s+fun updateConversionValue\(fine: Double, coarse: String\?, lockWindow: Boolean\)/);
+  assert.match(kotlin, /SmartBee\.updateConversionValue\(wholeNumber\(fine\), coarse, lockWindow\)/);
+  const swift = read('ios/SmartBeePixelBridge.swift');
+  assert.match(swift, /@objc\(updateConversionValue:coarse:lockWindow:\)\s*\n\s*func updateConversionValue\(_ fine: NSNumber, coarse: String\?, lockWindow: Bool\)/);
+  assert.match(swift, /SmartBee\.updateConversionValue\(SmartBeePixelBridge\.wholeNumber\(fine\), coarse: coarse, lockWindow: lockWindow\)/);
+  // A JavaScript number that is not a whole number (or a boolean) becomes an invalid value for the native rules.
+  assert.match(swift, /value == value\.rounded\(\)/);
+  assert.match(kotlin, /value == Math\.rint\(value\)/);
+  assert.match(read('ios/SmartBeePixelBridge.m'), /RCT_EXTERN_METHOD\(updateConversionValue:\(nonnull NSNumber \*\)fine coarse:\(NSString \*\)coarse lockWindow:\(BOOL\)lockWindow\)/);
+  const types = read('index.d.ts');
+  assert.match(types, /export type SmartBeeCoarseConversionValue = 'low' \| 'medium' \| 'high';/);
+  assert.match(types, /updateConversionValue\(fine: number, coarse\?: SmartBeeCoarseConversionValue \| null, lockWindow\?: boolean\): Promise<void>;/);
+  assert.equal(typeof require('../jest/mock.js').SmartBee.updateConversionValue, 'function');
 });

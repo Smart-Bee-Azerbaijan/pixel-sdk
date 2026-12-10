@@ -81,6 +81,14 @@ public class SmartBeePixelPlugin: NSObject, FlutterPlugin {
         return number.boolValue
     }
 
+    /// The integer value of a Dart number, or -1 (an invalid conversion value) when it is a boolean or not a whole number.
+    private static func wholeNumber(_ number: NSNumber) -> Int {
+        if CFGetTypeID(number) == CFBooleanGetTypeID() { return -1 }
+        let value = number.doubleValue
+        guard value.isFinite, value == value.rounded(), abs(value) <= 1_000_000 else { return -1 }
+        return Int(value)
+    }
+
     public func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
         let args = call.arguments as? [String: Any] ?? [:]
         switch call.method {
@@ -147,6 +155,12 @@ public class SmartBeePixelPlugin: NSObject, FlutterPlugin {
                     NSLog("[SmartBee] Flutter plugin: the deep link is not a valid URL, ignored")
                 }
             }
+            result(nil)
+        // The SKAdNetwork conversion value (spec 11.3): forwarded to the native SDK as it is; a `fine` that is not a
+        // whole number becomes an out-of-range one, so the SDK's own rule (0–63, otherwise nothing) decides.
+        case "updateConversionValue":
+            let fine = (args["fine"] as? NSNumber).map(SmartBeePixelPlugin.wholeNumber) ?? -1
+            SmartBee.updateConversionValue(fine, coarse: args["coarse"] as? String, lockWindow: SmartBeePixelPlugin.strictBool(args["lockWindow"]) ?? false)
             result(nil)
         case "getAnonymousId":
             result(SmartBee.anonymousId)

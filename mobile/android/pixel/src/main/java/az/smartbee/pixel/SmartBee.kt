@@ -498,6 +498,21 @@ public object SmartBee {
     }
 
     /**
+     * The SKAdNetwork conversion value of this install (`spec/PROTOCOL.md` 11.3): `fine` 0–63, `coarse` `"low"`, `"medium"`,
+     * `"high"` or `null`, `lockWindow` `false` by default. SKAdNetwork is Apple's install-attribution framework and has no
+     * Android counterpart, so here the method does nothing: it returns at once, creates no event, sends nothing, does not
+     * enter the queue of calls made before [init] and does not check its arguments. It exists so that code shared with the
+     * iOS SDK and the wrappers compiles and runs unchanged. From Java the overloads `updateConversionValue(fine)` and
+     * `updateConversionValue(fine, coarse)` exist as well.
+     */
+    @JvmStatic
+    @JvmOverloads
+    @Suppress("UNUSED_PARAMETER")
+    public fun updateConversionValue(fine: Int, coarse: String? = null, lockWindow: Boolean = false) {
+        // Yalnız iOS (SKAdNetwork): Android-də nüvəyə çağırış getmir, hadisə yaranmır, jurnala da yazılmır.
+    }
+
+    /**
      * The current anonymous id, or `null` when the SDK has not started, analytics consent is missing or not known yet.
      * After [reset] the new id is returned immediately; after consent is withdrawn `null` is returned immediately and
      * the id created by a later grant becomes available asynchronously.

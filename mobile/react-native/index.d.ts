@@ -40,6 +40,9 @@ export type SmartBeeAttributionMethod = 'referrer' | 'probabilistic';
 /** Receives the deferred deep link of a tracking-link install (spec/PROTOCOL.md, section 10.5). */
 export type SmartBeeDeferredDeepLinkListener = (deepLink: string, method: SmartBeeAttributionMethod) => void;
 
+/** The coarse SKAdNetwork conversion value (SKAdNetwork 4; iOS 16.1+). */
+export type SmartBeeCoarseConversionValue = 'low' | 'medium' | 'high';
+
 export interface SmartBeeApi {
   /** The SDK version (the wrapper and the native cores it contains are released together). */
   readonly sdkVersion: string;
@@ -97,6 +100,15 @@ export interface SmartBeeApi {
    * the next one. The SDK does not open the link.
    */
   onDeferredDeepLink(listener: SmartBeeDeferredDeepLinkListener | null): void;
+  /**
+   * Sets the SKAdNetwork conversion value of this install (SDK 1.2+, spec/PROTOCOL.md 11.3). iOS only: `fine` is an
+   * integer 0–63 (any other value: the native SDK does nothing, with a debug log), `coarse` is `'low'`, `'medium'` or
+   * `'high'` (any other value counts as absent), `lockWindow` (default `false`) is applied on iOS 16.1+ and only
+   * together with a coarse value. The values are forwarded to the native SDK as they are (no clamping; a lower fine
+   * value is not refused) and reach the OS only: nothing is sent to the server and no event is created. The first call
+   * registers the app with SKAdNetwork. On Android the call does nothing. Resolves at once; it never rejects.
+   */
+  updateConversionValue(fine: number, coarse?: SmartBeeCoarseConversionValue | null, lockWindow?: boolean): Promise<void>;
 }
 
 /** The version of this package. */

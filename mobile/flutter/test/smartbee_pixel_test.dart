@@ -165,6 +165,30 @@ void main() {
     expect(await SmartBee.getAnonymousId(), isNull);
   });
 
+  test('updateConversionValue forwards the values as given; coarse defaults to null and lockWindow to false', () async {
+    await SmartBee.updateConversionValue(20, coarse: 'high', lockWindow: true);
+    await SmartBee.updateConversionValue(0, coarse: 'low');
+    await SmartBee.updateConversionValue(63, lockWindow: true);
+    await SmartBee.updateConversionValue(5);
+    // Not validated here: the native SDK judges the values (spec 11.3).
+    await SmartBee.updateConversionValue(64, coarse: 'bogus', lockWindow: true);
+    await SmartBee.updateConversionValue(-1, coarse: '');
+    expect(calls.map((c) => c.method).toSet(), {'updateConversionValue'});
+    expect(calls.map((c) => c.arguments), [
+      {'fine': 20, 'coarse': 'high', 'lockWindow': true},
+      {'fine': 0, 'coarse': 'low', 'lockWindow': false},
+      {'fine': 63, 'coarse': null, 'lockWindow': true},
+      {'fine': 5, 'coarse': null, 'lockWindow': false},
+      {'fine': 64, 'coarse': 'bogus', 'lockWindow': true},
+      {'fine': -1, 'coarse': '', 'lockWindow': false},
+    ]);
+    // A native error and an unregistered plugin never throw.
+    handler = (_) => throw PlatformException(code: 'boom');
+    await SmartBee.updateConversionValue(1);
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(channel, null);
+    await SmartBee.updateConversionValue(1, coarse: 'medium');
+  });
+
   test('a native error and an unregistered plugin never throw', () async {
     handler = (_) => throw PlatformException(code: 'boom');
     expect(await SmartBee.init(key), isFalse);
@@ -313,7 +337,7 @@ void packagingTests(MethodChannel channel, List<MethodCall> calls) {
     // Every method the Dart side sends must have a counterpart in both native plugins.
     final dart = File('lib/smartbee_pixel.dart').readAsStringSync();
     final methods = RegExp(r"_invoke<[^(]+>\('(\w+)'").allMatches(dart).map((m) => m.group(1)!).toSet();
-    expect(methods, {'start', 'track', 'identify', 'screen', 'setConsent', 'reset', 'flush', 'handleDeepLink', 'getAnonymousId', 'getPendingDeferredDeepLink'});
+    expect(methods, {'start', 'track', 'identify', 'screen', 'setConsent', 'reset', 'flush', 'handleDeepLink', 'getAnonymousId', 'getPendingDeferredDeepLink', 'updateConversionValue'});
     final kotlin = File('android/src/main/kotlin/az/smartbee/pixel/flutter/SmartBeePixelPlugin.kt').readAsStringSync();
     final swift = File('ios/Classes/SmartBeePixelPlugin.swift').readAsStringSync();
     for (final method in methods) {
@@ -330,6 +354,11 @@ void packagingTests(MethodChannel channel, List<MethodCall> calls) {
     expect(swift.contains('private static let deferredDeepLinkMethod = "onDeferredDeepLink"'), isTrue);
     expect(swift.contains('target.invokeMethod(SmartBeePixelPlugin.deferredDeepLinkMethod, arguments: ["deepLink": deepLink, "method": method])'), isTrue);
     expect(swift.contains('if (reply as? Bool) == true { return }'), isTrue);
+    // The conversion value (spec 11.3): both plugins forward it to the native SDK as it is (iOS acts, Android's method
+    // does nothing); a `fine` that is not a whole number becomes an invalid value for the native rules.
+    expect(kotlin.contains('SmartBee.updateConversionValue(call.wholeNumber("fine"), call.text("coarse"), call.bool("lockWindow", false))'), isTrue);
+    expect(swift.contains('SmartBee.updateConversionValue(fine, coarse: args["coarse"] as? String, lockWindow: SmartBeePixelPlugin.strictBool(args["lockWindow"]) ?? false)'), isTrue);
+    expect(swift.contains('value == value.rounded()'), isTrue);
     // The native plugins default a missing consent purpose to false (consent fails closed).
     expect(kotlin.contains('rawConsent["analytics"] as? Boolean ?: false'), isTrue);
     expect(kotlin.contains('rawConsent["ads"] as? Boolean ?: false'), isTrue);

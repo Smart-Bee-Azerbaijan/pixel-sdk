@@ -145,6 +145,15 @@ class SmartBeePixelModule(private val context: ReactApplicationContext) : ReactC
         }
     }
 
+    /**
+     * The SKAdNetwork conversion value (spec 11.3). SKAdNetwork exists on iOS only: the native SDK's method exists here
+     * and does nothing. JavaScript sends `fine` as a number; a value that is not a whole number becomes an out-of-range one.
+     */
+    @ReactMethod
+    fun updateConversionValue(fine: Double, coarse: String?, lockWindow: Boolean) = guarded("updateConversionValue") {
+        SmartBee.updateConversionValue(wholeNumber(fine), coarse, lockWindow)
+    }
+
     @ReactMethod
     fun getAnonymousId(promise: Promise) {
         try {
@@ -217,6 +226,10 @@ class SmartBeePixelModule(private val context: ReactApplicationContext) : ReactC
                 // Logging is best effort.
             }
         }
+
+        /** The integer value of a JavaScript number, or -1 (an invalid conversion value) when it is not a whole number. */
+        private fun wholeNumber(value: Double): Int =
+            if (value.isFinite() && value == Math.rint(value) && Math.abs(value) <= 1_000_000) value.toInt() else -1
 
         // The deferred deep link (spec/PROTOCOL.md 10.5), process-wide: the native SDK hands it out once, so the module
         // keeps it until JavaScript can take it. The event needs a subscribed JavaScript listener on a live React

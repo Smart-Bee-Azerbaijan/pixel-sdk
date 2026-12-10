@@ -24,6 +24,7 @@ const SmartBee = {
   handleDeepLink: fn(() => {}),
   getAnonymousId: fn(() => Promise.resolve(null)),
   onDeferredDeepLink: fn(() => {}),
+  updateConversionValue: fn(() => Promise.resolve()),
 };
 
 module.exports = { __esModule: true, default: SmartBee, SmartBee, VERSION };

@@ -72,6 +72,14 @@ final class SmartBeePixelBridge: RCTEventEmitter {
         return number.boolValue
     }
 
+    /// The integer value of a JavaScript number, or -1 (an invalid conversion value) when it is a boolean or not a whole number.
+    private static func wholeNumber(_ number: NSNumber) -> Int {
+        if CFGetTypeID(number) == CFBooleanGetTypeID() { return -1 }
+        let value = number.doubleValue
+        guard value.isFinite, value == value.rounded(), abs(value) <= 1_000_000 else { return -1 }
+        return Int(value)
+    }
+
     private static func forward(_ text: String) {
         if text.isEmpty { return }
         if let url = parseLink(text) {
@@ -175,6 +183,14 @@ final class SmartBeePixelBridge: RCTEventEmitter {
         if !repeated { SmartBeePixelBridge.lastInitialLink = url }
         SmartBeePixelBridge.stateLock.unlock()
         if !repeated { SmartBeePixelBridge.forward(url) }
+    }
+
+    /// The SKAdNetwork conversion value (spec 11.3): forwarded to the native SDK as it is. JavaScript sends `fine` as a
+    /// number; a value that is not a whole number becomes an out-of-range one, so the SDK's own rule (0–63, otherwise
+    /// nothing) decides.
+    @objc(updateConversionValue:coarse:lockWindow:)
+    func updateConversionValue(_ fine: NSNumber, coarse: String?, lockWindow: Bool) {
+        SmartBee.updateConversionValue(SmartBeePixelBridge.wholeNumber(fine), coarse: coarse, lockWindow: lockWindow)
     }
 
     @objc(getAnonymousId:rejecter:)

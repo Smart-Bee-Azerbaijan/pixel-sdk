@@ -124,6 +124,10 @@ A tracking link (`https://c.cdnsb.net/l/{slug}`, created in the admin panel) rec
   SmartBee.setDeferredDeepLinkListener(null);   // removes the listener
   ```
 
+## SKAdNetwork conversion value (SDK 1.2+)
+
+`SmartBee.updateConversionValue(fine: Int, coarse: String? = null, lockWindow: Boolean = false)` (`@JvmStatic`, `@JvmOverloads`: from Java `updateConversionValue(20)`, `updateConversionValue(20, "high")`, `updateConversionValue(20, "high", true)`) exists for code shared with the iOS SDK and the wrappers ([spec/SDK-API.md](../../spec/SDK-API.md); [spec/PROTOCOL.md](../../spec/PROTOCOL.md), section 11.3). SKAdNetwork is Apple's install-attribution framework and has no Android counterpart, so on Android the method does nothing: it returns at once, creates no event, sends nothing, does not enter the queue of calls made before `init` and does not check its arguments (`SmartBee.updateConversionValue(-1, "bogus")` is as harmless as a valid call). The Android SDK ignores the `skan` schema of the key's configuration as well.
+
 ## Structure
 
 | File | Contents |

@@ -51,6 +51,9 @@ final class Core {
     /// Cavabdan saxlanan ilk toxunuş kampaniyasının ən böyük ölçüsü (JSON, bayt): kontekst həddindən (`maxCtxBytes`)
     /// kiçik qalsın deyə klik ID-ləri yalnız bu həddə qədər əlavə olunur.
     static let maxInstallCampaignBytes = 6_000
+    /// SKAdNetwork konversiya sxemi ilk açılışdan bu qədər sonra qiymətləndirilmir: 35 gün, SKAdNetwork 4-ün son
+    /// pəncərəsinin sonu (PROTOCOL.md 11.3).
+    static let conversionWindowMs: Int64 = 35 * 86_400_000
 
     enum Keys {
         static let anon = "anon_id"
@@ -73,6 +76,17 @@ final class Core {
         /// dərin keçid (verilən kimi silinir). `reset` və razılığın dəyişməsi bunlara toxunmur: quraşdırma birdir.
         static let installMethod = "install_method"
         static let installLink = "install_link"
+        /// SKAdNetwork konversiya dəyəri (PROTOCOL.md 11.3): keçirilmiş son incə dəyər, keçirilmiş ən yüksək kobud pillə
+        /// (`ConversionSchema.tiers` indeksi), sxemin sayğacları (JSON: ad → say), «nə isə keçirilib» nişanı,
+        /// `lock_after` kilidinin nişanı və ilk açılışın vaxtı (35 günlük pəncərənin başlanğıcı). Quraşdırmaya aiddirlər
+        /// və heç kimi tanıtmır: `reset` və razılığın dəyişməsi onlara toxunmur. İlk açılışın vaxtı razılıqdan asılı
+        /// olmayaraq yazılır (`install_method` kimi); qalanı diskə yalnız analitika razılığı ilə düşür.
+        static let skanFine = "skan_fine"
+        static let skanCoarse = "skan_coarse"
+        static let skanCounters = "skan_counters"
+        static let skanRegistered = "skan_registered"
+        static let skanLocked = "skan_locked"
+        static let skanFirstAt = "skan_first_at"
     }
 
     /// Tanınan `error` kodu olmayan `4xx` cavabı ilə ardıcıl rədd olunan toplunun vəziyyəti (yaddaşda `Keys.stuck`
@@ -185,8 +199,28 @@ final class Core {
     /// Təxirə salınmış dərin keçidin dinləyicisi (`SmartBee.onDeferredDeepLink`); əsas axına keçidi `SmartBee` edir.
     private var linkListener: ((String, String) -> Void)?
 
+    /// SKAdNetwork konversiya dəyərinin yadda saxlanan vəziyyəti (PROTOCOL.md 11.3; açarlar `Keys.skan…`).
+    private struct ConversionState: Equatable {
+        /// Keçirilmiş son incə dəyər (metod aşağı sala bilər, sxem yalnız bundan yuxarı keçirir); heç nə keçirilməyibsə nil.
+        var fine: Int?
+        /// Keçirilmiş ən yüksək kobud pillə (`ConversionSchema.tiers` indeksi); heç biri keçirilməyibsə nil.
+        var coarse: Int?
+        /// Sxemin sayğacları: `fine` yazısı olan hər ad üçün sxem alınandan bəri qəbul olunmuş eventlərin sayı.
+        var counters: [String: Int] = [:]
+        /// Metod və ya sxem nə isə keçirib: tətbiq SKAdNetwork üçün qeydiyyatdan keçib.
+        var registered = false
+        /// `lock_after` kilidi keçirilib (quraşdırmada ən çox bir dəfə).
+        var locked = false
+    }
+    private var conversion = ConversionState()
+    /// Vəziyyət dəyişib, amma analitika razılığı olmadığından (və ya hələ məlum olmadığından) diskə yazılmayıb.
+    private var conversionUnsaved = false
+    /// SKAdNetwork çağırışını edən; testlərdə saxta tətbiq.
+    private let caller: ConversionCaller
+
     /// `gate`: açıq çağırışların çağıran axında dərhal qoyduğu razılıq qadağaları (bax `ConsentGate`).
     /// `mark`: çağıran axında diskə yazılmış, hələ icra olunmamış rədd nişanı (bax `ConsentMark`); `start` onu tətbiq edir.
+    /// `conversion`: SKAdNetwork çağırışını edən (PROTOCOL.md 11.3); verilməyibsə sistemin özü (macOS-da heç nə etmir).
     init(
         key: String,
         options: SmartBeeOptions,
@@ -195,10 +229,12 @@ final class Core {
         transport: Transport,
         env: Env,
         gate: ConsentGate = ConsentGate(),
-        mark: ConsentMark? = nil
+        mark: ConsentMark? = nil,
+        conversion: ConversionCaller? = nil
     ) {
         self.key = key
         self.mark = mark
+        self.caller = conversion ?? (StoreKitConversionCaller() as ConversionCaller)
         self.options = options
         self.disk = store
         self.store = store
@@ -253,6 +289,12 @@ final class Core {
         let cached = RemoteConfig.parse(disk.get(Keys.config))
         config = cached ?? RemoteConfig.standard
         haveConfig = cached != nil
+        conversion = loadConversion()
+        // İlk açılışın vaxtı — SKAdNetwork sxeminin 35 günlük pəncərəsinin başlanğıcı (PROTOCOL.md 11.3) — razılıqdan
+        // asılı olmayaraq yazılır: heç kimi tanıtmır (`install_method` kimi quraşdırmanındır) və pəncərə əsl ilk açılışdan
+        // sayılmalıdır, razılıq (və onunla AppInstall) sonra gəlsə də: sistemin pəncərələri elə o gün başlayır. SDK köhnə
+        // versiyadan yenilənibsə bu SDK-nın ilk açılışı götürülür (daha erkən an məlum deyil).
+        if conversionFirstLaunch() == nil { disk.put(Keys.skanFirstAt, String(env.now())) }
         keyOffAt = disk.get(Keys.keyOffAt).flatMap { Int64($0) } ?? 0
         keyOff = keyOffAt != 0
         if let saved = disk.get(Keys.consent) {
@@ -311,7 +353,11 @@ final class Core {
             scrubQueue(withdrawn: !adsConsent)
         }
         noticeUpdate()
+        // Keşlənmiş sxemin sayğacları AppInstall-dan əvvəl uyğunlaşdırılır ki, o da (sxemdədirsə) sayılsın; qeydiyyat
+        // ondan sonra gəlir (AppInstall özü nə isə keçiribsə artıq lazım deyil).
+        conversionSchemaReceived()
         lifecycleVersionEvents()
+        registerConversion()
     }
 
     /// Saxlanmış konfiq və növbə başqa açara və ya ünvana aiddirsə atılır (identifikatorlar və razılıq qalır).
@@ -444,6 +490,8 @@ final class Core {
         if !was { anonId = env.uuid() }
         settle()
         store.put(Keys.anon, anonId)
+        // Razılıqsız yaddaşda qalmış konversiya vəziyyəti indi diskə yazılır (PROTOCOL.md 11.3).
+        if conversionUnsaved { saveConversion() }
         if !ads {
             scrubCampaign()
             scrubQueue(withdrawn: true)
@@ -493,7 +541,11 @@ final class Core {
             log("invalid event name")
             return
         }
-        if config.blockedEvents.contains(name) || sampledOut() { return }
+        if config.blockedEvents.contains(name) { return }
+        // Qəbul olunmuş event (ad yoxlaması, `blocked_events`, analitika razılığı): konversiya sxemi onu seçmədən asılı
+        // olmayaraq görür — dəyər bu cihaz haqqındadır, seçmə haqqında yox (PROTOCOL.md 11.3).
+        conversionEvent(name)
+        if sampledOut() { return }
         var event = base(type: "track", origin: origin, at: at)
         event["name"] = name
         if let eventId = eventId {
@@ -777,6 +829,183 @@ final class Core {
         } else {
             store.put(Keys.installLink, cleaned)
         }
+    }
+
+    // MARK: - SKAdNetwork konversiya dəyəri (PROTOCOL.md 11.3)
+
+    /// `SmartBee.updateConversionValue`: dəyərlər sistemə verildiyi kimi keçirilir (kəsilmir, qaldırılmır, aşağı incə dəyər
+    /// rədd edilmir — tətbiq öz sxemini bilir). Analitika və reklam razılığından və ATT-dən asılı deyil: çağırış yalnız
+    /// cihazdakı SKAdNetwork-ə çatır, serverə heç nə getmir, event yaranmır. Yararsız `fine` çağırışı ləğv edir, tanınmayan
+    /// `coarse` yox sayılır; `lockWindow` yalnız kobud dəyərlə birlikdə keçirilir (çağıran iOS 16.1-dən aşağıda onu
+    /// nəzərə almır). Keçirilən son incə dəyər və ən yüksək kobud pillə yadda saxlanır: sxem onlardan aşağı düşmür.
+    func updateConversionValue(_ fine: Int, coarse: String?, lockWindow: Bool) {
+        guard started else { return }
+        guard fine >= 0, fine <= ConversionSchema.maxFine else {
+            log("updateConversionValue: fine value \(fine) is outside 0–\(ConversionSchema.maxFine), ignored")
+            return
+        }
+        var tier: String?
+        if let given = coarse {
+            if ConversionSchema.tiers.contains(given) {
+                tier = given
+            } else {
+                log("updateConversionValue: unknown coarse value \"\(given)\", treated as absent")
+            }
+        }
+        guard caller.available else {
+            log("updateConversionValue: SKAdNetwork conversion values need iOS 14 or later, ignored")
+            return
+        }
+        passConversion(fine: fine, coarse: tier, lock: lockWindow, source: "updateConversionValue")
+    }
+
+    /// Diskdəki vəziyyət; yararsız dəyər yox sayılır.
+    private func loadConversion() -> ConversionState {
+        var state = ConversionState()
+        if let fine = disk.get(Keys.skanFine).flatMap({ Int($0) }), fine >= 0, fine <= ConversionSchema.maxFine { state.fine = fine }
+        if let tier = disk.get(Keys.skanCoarse).flatMap({ Int($0) }), tier >= 0, tier < ConversionSchema.tiers.count { state.coarse = tier }
+        if let saved = disk.get(Keys.skanCounters), let object = Util.parseObject(saved) {
+            for (name, value) in object {
+                guard Util.isValidName(name), let count = Util.int(value), count >= 0, count <= Int64(Int32.max) else { continue }
+                state.counters[name] = Int(count)
+            }
+        }
+        state.registered = disk.get(Keys.skanRegistered) != nil
+        state.locked = disk.get(Keys.skanLocked) != nil
+        return state
+    }
+
+    /// Vəziyyəti diskə yazır — yalnız analitika razılığı varsa (və məlumdursa); yoxdursa yaddaşda qalır və razılıq
+    /// veriləndə yazılır (`applyConsent`). Birbaşa diskə gedir, gözləyən qata yox: dəyərlər heç kimi tanıtmır və
+    /// quraşdırmaya aiddir.
+    private func saveConversion() {
+        guard analytics, !undecided else {
+            conversionUnsaved = true
+            return
+        }
+        conversionUnsaved = false
+        writeConversion(Keys.skanFine, conversion.fine.map { String($0) })
+        writeConversion(Keys.skanCoarse, conversion.coarse.map { String($0) })
+        var counters: String?
+        if !conversion.counters.isEmpty {
+            var object: [String: Any] = [:]
+            for (name, count) in conversion.counters { object[name] = count }
+            counters = Util.jsonString(object)
+        }
+        writeConversion(Keys.skanCounters, counters)
+        writeConversion(Keys.skanRegistered, conversion.registered ? "1" : nil)
+        writeConversion(Keys.skanLocked, conversion.locked ? "1" : nil)
+    }
+
+    /// Dəyər dəyişibsə yazır (nil: silir); dəyişməyibsə diskə toxunmur.
+    private func writeConversion(_ key: String, _ value: String?) {
+        if disk.get(key) == value { return }
+        if let value = value {
+            disk.put(key, value)
+        } else {
+            disk.remove(key)
+        }
+    }
+
+    /// İlk açılışın saxlanmış vaxtı (`start` yazır); yoxdursa və ya pozulubsa nil.
+    private func conversionFirstLaunch() -> Int64? {
+        guard let first = disk.get(Keys.skanFirstAt).flatMap({ Int64($0) }), first > 0 else { return nil }
+        return first
+    }
+
+    /// Sxem ilk açılışdan 35 gün sonraya qədər qiymətləndirilir (SKAdNetwork 4-ün son pəncərəsinin sonu; bax `start`).
+    /// Nişan sonradan pozulubsa indidən sayılır. Saat geri çəkilibsə pəncərə vaxtından əvvəl bağlanmır.
+    private func conversionWindowOpen() -> Bool {
+        let now = env.now()
+        var first = conversionFirstLaunch() ?? 0
+        if first <= 0 {
+            first = now
+            disk.put(Keys.skanFirstAt, String(first))
+        }
+        let age = now.subtractingReportingOverflow(first)
+        return !age.overflow && age.partialValue <= Core.conversionWindowMs
+    }
+
+    /// Sxem alındı (konfiq cavabı və ya başlanğıcda keş): sayğaclar sxemin `fine` adlarına uyğunlaşdırılır — yeni ad
+    /// 0-dan başlayır (ondan əvvəl qəbul olunmuş eventlər sayılmır), sxemdən çıxan adın sayğacı silinir (qayıdanda yenə
+    /// 0-dan). `skan` olmayan konfiq adsız sxemdir: bütün sayğaclar silinir. Qalan vəziyyətə (son dəyərlər, qeydiyyat,
+    /// kilid) toxunulmur: onlar quraşdırmanındır, sxemin yox. 35 günlük pəncərə bağlanandan sonra sayğaclara heç
+    /// toxunulmur (nə yaranır, nə silinir): sxem artıq qiymətləndirilmir.
+    private func conversionSchemaReceived() {
+        guard caller.available, conversionWindowOpen() else { return }
+        var counters: [String: Int] = [:]
+        for name in config.skan?.countedNames ?? [] { counters[name] = conversion.counters[name] ?? 0 }
+        if counters == conversion.counters { return }
+        conversion.counters = counters
+        saveConversion()
+    }
+
+    /// Sxemli konfiq məlumdur, amma hələ heç nə keçirilməyib (nə sxem, nə metod): tətbiq qeydiyyatdan keçsin, SKAdNetwork 3
+    /// taymeri işə düşsün və ilk pəncərə işlənsin deyə kobud dəyərsiz incə `0` bir dəfə keçirilir. Sxemsiz konfiqdə SDK
+    /// SKAdNetwork-ü yalnız metod çağırılanda çağırır.
+    private func registerConversion() {
+        guard config.skan != nil, !conversion.registered, caller.available, conversionWindowOpen() else { return }
+        passConversion(fine: 0, coarse: nil, lock: false, source: "registration")
+    }
+
+    /// Qəbul olunmuş event sxemlə tutuşdurulur («Order of application»): adın sayğacı artır (ad sxemin `fine` yazısındadırsa),
+    /// uyğun gələn bütün yazılar oxunur — sayğacı dəqiq `count`-a bərabər olan `fine` yazıları və adın kobud pilləsi — və
+    /// ən yüksək incə dəyərlə ən yüksək kobud pillə qalib gəlir. Yalnız yadda saxlanandan yuxarı dəyər keçirilir; heç nəyi
+    /// qaldırmayan uyğunluq heç nə keçirmir, ilk `lock_after` uyğunluğu isə indiki dəyərləri `lockWindow: true` ilə keçirir
+    /// (quraşdırmada bir dəfə; sonrakı uyğunluqlar adidir). Kilid yalnız kobud dəyərlə keçirilə bilir (Apple-ın üç
+    /// arqumentli çağırışı): hələ heç bir pillə yoxdursa uyğunluq kilidi işlətmir və heç nə keçirmir — kilid pillə
+    /// yaranandan sonrakı ilk uyğunluğa qalır. Bir event üçün ən çox bir OS çağırışı.
+    private func conversionEvent(_ name: String) {
+        guard let schema = config.skan, caller.available, conversionWindowOpen() else { return }
+        var matched = false
+        var fineValue: Int?
+        var countersChanged = false
+        if schema.countedNames.contains(name) {
+            let count = (conversion.counters[name] ?? 0) + 1
+            conversion.counters[name] = count
+            countersChanged = true
+            for entry in schema.fine where entry.event == name && entry.count == count {
+                matched = true
+                fineValue = max(fineValue ?? -1, entry.value)
+            }
+        }
+        let tier = schema.coarse[name]
+        if tier != nil { matched = true }
+        var nextFine = conversion.fine
+        var raises = false
+        if let value = fineValue, value > (conversion.fine ?? -1) {
+            nextFine = value
+            raises = true
+        }
+        var nextCoarse = conversion.coarse
+        if let tier = tier, tier > (conversion.coarse ?? -1) {
+            nextCoarse = tier
+            raises = true
+        }
+        let lock = nextCoarse != nil && matched && !conversion.locked && schema.lockAfter == name
+        guard raises || lock else {
+            if countersChanged { saveConversion() }
+            return
+        }
+        if lock { conversion.locked = true }
+        passConversion(fine: nextFine ?? 0, coarse: nextCoarse.map { ConversionSchema.tiers[$0] }, lock: lock, source: "schema")
+    }
+
+    /// Dəyəri sistemə ötürür və vəziyyəti yeniləyir: son incə dəyər, ən yüksək kobud pillə, qeydiyyat. Kilid yalnız kobud
+    /// dəyərlə birlikdə ötürülür (Apple-ın üç arqumentli çağırışı); onsuz sistem onu onsuz da nəzərə almazdı.
+    private func passConversion(fine: Int, coarse: String?, lock: Bool, source: String) {
+        let locking = lock && coarse != nil
+        caller.update(fine: fine, coarse: coarse, lockWindow: locking) { [weak self] message in self?.log(message) }
+        conversion.fine = fine
+        if let tier = coarse, let index = ConversionSchema.tiers.firstIndex(of: tier) {
+            conversion.coarse = max(conversion.coarse ?? -1, index)
+        }
+        conversion.registered = true
+        saveConversion()
+        var text = "\(source): conversion value \(fine)"
+        if let tier = coarse { text += " / \(tier)" }
+        if locking { text += ", lock window" }
+        log(text + " passed to SKAdNetwork")
     }
 
     // MARK: - Eventin qurulması
@@ -1422,6 +1651,8 @@ final class Core {
             if let etag = result.etag { disk.put(Keys.configEtag, etag) } else { disk.remove(Keys.configEtag) }
             disk.put(Keys.configAt, String(now))
             haveConfig = true
+            // Yeni sxem alındı: sayğaclar dərhal uyğunlaşdırılır (bundan sonra qəbul olunan eventlər sayılır).
+            conversionSchemaReceived()
         } else if result.status == 304, haveConfig {
             disk.put(Keys.configAt, String(now))
         } else if result.status == 404, result.error == HttpResult.errorUnknownKey {
@@ -1450,5 +1681,8 @@ final class Core {
         resolve()
         applyConsent(was: was)
         if !config.enabled { clearQueue() }
+        // Sxemli konfiq məlumdur: hələ heç nə keçirilməyibsə tətbiq SKAdNetwork üçün qeydiyyatdan keçir (razılıqdan asılı
+        // deyil; AppInstall yuxarıda nə isə keçiribsə artıq lazım deyil).
+        registerConversion()
     }
 }

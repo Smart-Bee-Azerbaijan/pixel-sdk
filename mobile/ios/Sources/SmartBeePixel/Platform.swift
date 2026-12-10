@@ -21,6 +21,12 @@ import AppTrackingTransparency
 #if canImport(AdServices) && os(iOS)
 import AdServices
 #endif
+// SKAdNetwork konversiya dəyəri (spec 11.3) yalnız iOS-da (Mac Catalyst daxil) ötürülür. StoreKit hər iOS-da var, ona görə
+// adi şəkildə idxal olunur (zəif bağlama lazım deyil); API-nin versiyası `#available` ilə yoxlanır. macOS-da (testlər,
+// körpülərin tip yoxlaması) modul olsa da işlədilmir, tvOS / watchOS / visionOS-da SKAdNetwork yoxdur.
+#if canImport(StoreKit) && os(iOS)
+import StoreKit
+#endif
 
 /// SDK-nın fayllarının yeri: tətbiqin Application Support qovluğunda ayrıca qovluq.
 /// Qovluq ehtiyat nüsxədən (iCloud / kompüter) çıxarılır ki, anonim ID başqa cihaza bərpa olunub
@@ -961,3 +967,108 @@ final class TokenBox {
         return value
     }
 }
+
+/// Hansı SKAdNetwork çağırışının ediləcəyi (PROTOCOL.md 11.3-ün cədvəli): yalnız iOS versiyasından və kobud dəyərin
+/// olub-olmamasından asılıdır. Təmiz funksiya, platformadan asılı deyil (macOS-da testlənir); `StoreKitConversionCaller`
+/// onu `#available` qoruyucuları altında işlədir.
+enum ConversionRoute: Equatable {
+    /// iOS 14-dən aşağı (və SKAdNetwork olmayan platformalar): heç nə.
+    case unavailable
+    /// 14.0–15.3: `updateConversionValue(_:)`.
+    case legacy
+    /// 15.4–16.0; 16.1+-da da kobud dəyər yoxdursa (və ya tanınmırsa): `updatePostbackConversionValue(_:completionHandler:)`.
+    case postback
+    /// 16.1+ tanınan kobud dəyərlə: `updatePostbackConversionValue(_:coarseValue:lockWindow:completionHandler:)`.
+    case postbackCoarse
+
+    static func resolve(iosMajor: Int, minor: Int, coarse: String?) -> ConversionRoute {
+        if iosMajor > 16 || (iosMajor == 16 && minor >= 1) {
+            if let tier = coarse, ConversionSchema.tiers.contains(tier) { return .postbackCoarse }
+            return .postback
+        }
+        if iosMajor > 15 || (iosMajor == 15 && minor >= 4) { return .postback }
+        if iosMajor >= 14 { return .legacy }
+        return .unavailable
+    }
+}
+
+/// SKAdNetwork konversiya dəyərinin Apple tətbiqi (PROTOCOL.md 11.3). Hansı çağırışın ediləcəyi yalnız iOS versiyasından
+/// asılıdır (`ConversionRoute`): 16.1+ `updatePostbackConversionValue(_:coarseValue:lockWindow:completionHandler:)` (kobud
+/// dəyər yoxdursa iki arqumentli forma, kilid nəzərə alınmır), 15.4–16.0 `updatePostbackConversionValue(_:completionHandler:)`,
+/// 14.0–15.3 `updateConversionValue(_:)`, 14-dən aşağı heç nə. `registerAppForAdNetworkAttribution()` çağırılmır: ilk
+/// yeniləmə özü qeydiyyatdır. Cihazdan heç nə çıxmır; tamamlanma xətası yalnız sazlama loquna yazılır.
+final class StoreKitConversionCaller: ConversionCaller {
+    var available: Bool {
+        #if canImport(StoreKit) && os(iOS)
+        if #available(iOS 14.0, *) { return true }
+        return false
+        #else
+        return false
+        #endif
+    }
+
+    func update(fine: Int, coarse: String?, lockWindow: Bool, log: @escaping (String) -> Void) {
+        #if canImport(StoreKit) && os(iOS)
+        let completion: (Error?) -> Void = { error in
+            if let error = error { log("SKAdNetwork did not accept the conversion value: \(error.localizedDescription)") }
+        }
+        let version = StoreKitConversionCaller.apiVersion
+        switch ConversionRoute.resolve(iosMajor: version.major, minor: version.minor, coarse: coarse) {
+        case .postbackCoarse:
+            if #available(iOS 16.1, *), let tier = coarse, let value = StoreKitConversionCaller.coarseValue(tier) {
+                SKAdNetwork.updatePostbackConversionValue(fine, coarseValue: value, lockWindow: lockWindow, completionHandler: completion)
+            }
+        case .postback:
+            if #available(iOS 15.4, *) {
+                SKAdNetwork.updatePostbackConversionValue(fine, completionHandler: completion)
+            }
+        case .legacy:
+            if #available(iOS 14.0, *) {
+                // 14.0–15.3: köhnəlmiş `updateConversionValue(_:)`, protokol tələbi üzərindən (bax `LegacyConversionUpdating`).
+                (SKAdNetwork.self as LegacyConversionUpdating.Type).updateConversionValue(fine)
+            }
+        case .unavailable:
+            break
+        }
+        #endif
+    }
+
+    #if canImport(StoreKit) && os(iOS)
+    /// Marşrut üçün qüvvədə olan iOS versiyası: `#available` ilə təsdiqlənən ən yüksək hədd. `ProcessInfo`-nun versiyası
+    /// işlədilmir: Mac Catalyst-də o, macOS-un versiyasıdır və cədvəl yanlış oxunardı; `#available` orada da iOS
+    /// qarşılığı ilə işləyir.
+    private static var apiVersion: (major: Int, minor: Int) {
+        if #available(iOS 16.1, *) { return (major: 16, minor: 1) }
+        if #available(iOS 15.4, *) { return (major: 15, minor: 4) }
+        if #available(iOS 14.0, *) { return (major: 14, minor: 0) }
+        return (major: 13, minor: 0)
+    }
+
+    @available(iOS 16.1, *)
+    private static func coarseValue(_ tier: String) -> SKAdNetwork.CoarseConversionValue? {
+        switch tier {
+        case "low":
+            return .low
+        case "medium":
+            return .medium
+        case "high":
+            return .high
+        default:
+            return nil
+        }
+    }
+    #endif
+}
+
+#if canImport(StoreKit) && os(iOS)
+/// `SKAdNetwork.updateConversionValue(_:)` iOS 15.4-dən köhnəlmişdir və yalnız 14.0–15.3-də çağırılır. Çağırış bu
+/// protokolun (köhnəlməmiş) tələbi üzərindən gedir: tətbiqin hədəf versiyasından asılı olmayaraq köhnəlmə xəbərdarlığı
+/// yaranmır (Swift-də `#pragma` yoxdur).
+@available(iOS 14.0, *)
+private protocol LegacyConversionUpdating {
+    static func updateConversionValue(_ conversionValue: Int)
+}
+
+@available(iOS 14.0, *)
+extension SKAdNetwork: LegacyConversionUpdating {}
+#endif

@@ -153,6 +153,18 @@ extension Env {
     func random() -> Double { return Double.random(in: 0..<1) }
 }
 
+/// SKAdNetwork konversiya dəyərini sistemə ötürən (PROTOCOL.md 11.3). Apple tətbiqi Platform.swift-dədir
+/// (`StoreKitConversionCaller`); testlərdə saxta tətbiq çağırışları qeyd edir. Cihazdan heç nə çıxmır: çağırış yalnız
+/// sistemin öz SKAdNetwork-ünə çatır.
+protocol ConversionCaller: AnyObject {
+    /// Bu sistemdə SKAdNetwork konversiya dəyəri API-si var (iOS 14+; macOS, tvOS, watchOS və visionOS-da yoxdur).
+    var available: Bool { get }
+    /// `fine` 0–63; `coarse` `low` / `medium` / `high` və ya nil; `lockWindow` yalnız `coarse` ilə verilir (Apple-ın
+    /// üç arqumentli çağırışı). SDK növbəsindən çağırılır, əsas axından kənarda. Sistemin tamamlanma xətası `log` ilə
+    /// yazılır; `log` istənilən axından çağırıla bilər.
+    func update(fine: Int, coarse: String?, lockWindow: Bool, log: @escaping (String) -> Void)
+}
+
 /// Reklam identifikatoru (IDFA) və App Tracking Transparency vəziyyəti.
 struct AdvertisingInfo {
     /// ATT vəziyyəti: `authorized`, `denied`, `restricted` və ya `not_determined`.
@@ -292,6 +304,8 @@ struct RemoteConfig {
     var maxQueue = 1000
     /// SDK-nın ən son buraxılmış versiyası (`sdk_latest`); yoxdursa və ya yararsızdırsa nil.
     var sdkLatest: String?
+    /// SKAdNetwork konversiya dəyəri sxemi (`skan`, PROTOCOL.md 11.3); konfiqdə yoxdursa və ya obyekt deyilsə nil.
+    var skan: ConversionSchema?
 
     // Serverdən gələn dəyərlərin təhlükəsiz hədləri (Android ilə eynidir): səhv və ya zərərli konfiq cihazı
     // saniyədə bir sorğuya, tək eventlik toplulara və ya hədsiz növbəyə məcbur edə bilməz.
@@ -347,7 +361,66 @@ struct RemoteConfig {
             if let v = Util.int(flush["max_batch"]) { config.maxBatch = Int(clamp(v, minBatch, maxBatchLimit)) }
             if let v = Util.int(flush["max_queue"]) { config.maxQueue = Int(clamp(v, minQueue, maxQueueLimit)) }
         }
+        config.skan = ConversionSchema.parse(o["skan"])
         return config
+    }
+}
+
+// MARK: - SKAdNetwork konversiya dəyəri sxemi (PROTOCOL.md 11.3)
+
+/// Konfiqin `skan` obyekti: qəbul olunmuş eventləri konversiya dəyərlərinə çevirən, serverin idarə etdiyi sxem.
+/// Server obyekti paylamazdan əvvəl təsdiqləyir; SDK oxuya bilmədiyi yazını və tanımadığı üzvü nəzərə almır.
+struct ConversionSchema: Equatable {
+    /// `fine` yazısı: `event` adlı qəbul olunmuş eventin sayğacı dəqiq `count`-a çatanda incə dəyər `value` olur.
+    struct Entry: Equatable {
+        var event: String
+        var value: Int
+        var count: Int
+    }
+
+    /// Kobud pillələr, artan sırada; indeks pillənin dərəcəsidir.
+    static let tiers = ["low", "medium", "high"]
+    static let maxEntries = 64
+    static let maxFine = 63
+    static let maxCount = 100
+
+    var fine: [Entry] = []
+    /// Event adı → kobud pillənin indeksi (`tiers`); ad bir neçə pillədədirsə ən yüksəyi.
+    var coarse: [String: Int] = [:]
+    var lockAfter: String?
+
+    /// `fine` yazısı olan adlar: sayğac yalnız onlar üçün saxlanır.
+    var countedNames: Set<String> { return Set(fine.map { $0.event }) }
+
+    /// Konfiqin `skan` üzvündən. Obyekt deyilsə nil (sxem yoxdur). Yararsız ad, dəyər və ya say daşıyan `fine` yazısı,
+    /// üç pillədən başqa `coarse` üzvü və yararsız `lock_after` atılır; hər siyahıdan ən çox `maxEntries` oxunur.
+    static func parse(_ raw: Any?) -> ConversionSchema? {
+        guard let object = raw as? [String: Any] else { return nil }
+        var schema = ConversionSchema()
+        if let list = object["fine"] as? [Any] {
+            for item in list.prefix(maxEntries) {
+                guard let entry = item as? [String: Any],
+                      let event = entry["event"] as? String, Util.isValidName(event),
+                      let value = Util.int(entry["value"]), value >= 0, value <= Int64(maxFine) else { continue }
+                var count = 1
+                if let given = entry["count"] {
+                    guard let number = Util.int(given), number >= 1, number <= Int64(maxCount) else { continue }
+                    count = Int(number)
+                }
+                schema.fine.append(Entry(event: event, value: Int(value), count: count))
+            }
+        }
+        if let groups = object["coarse"] as? [String: Any] {
+            for (index, tier) in tiers.enumerated() {
+                guard let names = groups[tier] as? [Any] else { continue }
+                for item in names.prefix(maxEntries) {
+                    guard let name = item as? String, Util.isValidName(name) else { continue }
+                    schema.coarse[name] = max(schema.coarse[name] ?? -1, index)
+                }
+            }
+        }
+        if let name = object["lock_after"] as? String, Util.isValidName(name) { schema.lockAfter = name }
+        return schema
     }
 }
 

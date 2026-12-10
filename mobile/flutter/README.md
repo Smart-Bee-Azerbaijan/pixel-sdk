@@ -43,6 +43,7 @@ SmartBee.reset();
 | `SmartBee.handleDeepLink(String url)` | |
 | `SmartBee.getAnonymousId()` | `Future<String?>` |
 | `SmartBee.onDeferredDeepLink(SmartBeeDeferredDeepLinkListener? listener)` | `listener(String deepLink, String method)`, `method`: `'referrer'` or `'probabilistic'`; see [Install attribution](#install-attribution). |
+| `SmartBee.updateConversionValue(int fine, {String? coarse, bool lockWindow = false})` | `Future<void>`; SDK 1.2+, iOS only (SKAdNetwork), completes at once on Android; see [SKAdNetwork conversion values](#skadnetwork-conversion-values-ios-sdk-12). |
 | `SmartBee.sdkVersion` · `SmartBee.version` | The package version; the native cores inside it are released together with it. |
 
 - **Initialise in one place**, once, as early as possible. `init` completes with `true` when the plugin accepted the call and handed it to the native SDK (plugin registered, key well-formed) and with `false` otherwise; it never throws. `true` is not a statement about the native SDK itself: for example, in a process of a multi-process Android app that is not the main process the call is accepted but the SDK stays disabled there. A repeated `init` does not restart the SDK or change the key: it is passed on to the native SDK, which applies only its more restrictive options (purposes set to `false` in `consent`, `collectAdvertisingId: false`), and a warning is logged.
@@ -78,6 +79,20 @@ SmartBee.onDeferredDeepLink((deepLink, method) {
   if (method == 'referrer') router.go(deepLink);
 });
 SmartBee.onDeferredDeepLink(null);   // removes the listener
+```
+
+## SKAdNetwork conversion values (iOS, SDK 1.2+)
+
+SKAdNetwork lets the advertised app attach a conversion value to the postback the installing device sends: a **fine** value 0–63 and, from SKAdNetwork 4, a **coarse** value `low` / `medium` / `high` ([spec/PROTOCOL.md](../../spec/PROTOCOL.md), section 11.3). The native iOS SDK sets it in two ways: this method, and the `skan` schema of the key's configuration, which maps events to values in the admin panel without an app update; the method and the schema share the remembered last values, and the schema never goes below them. Android has no SKAdNetwork: there the method exists and does nothing.
+
+- **`SmartBee.updateConversionValue(int fine, {String? coarse, bool lockWindow = false})`** returns a `Future<void>`: on iOS it is forwarded to the native SDK as it is, on Android it completes at once and does nothing; it never throws. `fine`: an integer 0–63 (any other value: the native SDK does nothing, with a debug log; the plugin does not check it). `coarse`: `'low'`, `'medium'` or `'high'`, optional (any other string counts as absent). `lockWindow`: default `false`; applied on iOS 16.1+ and only together with a coarse value, otherwise ignored. The values are passed to the OS as given (no clamping, a lower fine value is not refused). The native SDK calls `SKAdNetwork.updatePostbackConversionValue(_:coarseValue:lockWindow:completionHandler:)` on iOS 16.1+ (`updatePostbackConversionValue(_:completionHandler:)` when `coarse` is absent), `updatePostbackConversionValue(_:completionHandler:)` on 15.4–16.0 and `updateConversionValue(_:)` on 14.0–15.3; it does nothing below iOS 14.
+- **Registration.** The first call (by this method or by the configuration's `skan` schema) registers the app with SKAdNetwork; without `skan` and without a call the app never registers and the device sends no postback for it. This is the default, and it is what an app that manages SKAdNetwork itself or through another SDK needs.
+- **Consent and wire.** The call does not depend on `analytics` or `ads` consent or on the ATT status: it reaches the OS only; nothing is sent to the server, no event is created and the wire format does not change. It runs on the native SDK's queue, never blocks the main thread and returns nothing (the SDK cannot know whether the OS accepted the value); a call before `init` waits like other calls.
+- **Receiving the postbacks.** To receive the SKAdNetwork postbacks that installing devices send to the app's developer, the iOS app's `Info.plist` sets `NSAdvertisingAttributionReportEndpoint` to `https://cdnsb.net` — the registrable domain (eTLD+1) of the collector's host, not `c.cdnsb.net`: Apple ignores subdomains and the device posts to `https://cdnsb.net/.well-known/skadnetwork/report-attribution/` ([spec/PROTOCOL.md](../../spec/PROTOCOL.md), section 11.1); the SDK has no part in that.
+
+```dart
+await SmartBee.updateConversionValue(20, coarse: 'high', lockWindow: true);   // completes at once on Android
+await SmartBee.updateConversionValue(5);                                       // fine only; coarse absent, lockWindow false
 ```
 
 ## Supported versions

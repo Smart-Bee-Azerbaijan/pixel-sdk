@@ -12,6 +12,7 @@ RCT_EXTERN_METHOD(reset)
 RCT_EXTERN_METHOD(flush)
 RCT_EXTERN_METHOD(handleDeepLink:(NSString *)url)
 RCT_EXTERN_METHOD(handleInitialLink:(NSString *)url)
+RCT_EXTERN_METHOD(updateConversionValue:(nonnull NSNumber *)fine coarse:(NSString *)coarse lockWindow:(BOOL)lockWindow)
 RCT_EXTERN_METHOD(getAnonymousId:(RCTPromiseResolveBlock)resolve rejecter:(RCTPromiseRejectBlock)reject)
 RCT_EXTERN_METHOD(getPendingDeferredDeepLink:(RCTPromiseResolveBlock)resolve rejecter:(RCTPromiseRejectBlock)reject)
 

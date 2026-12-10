@@ -41,6 +41,7 @@ A step-by-step integration guide (in Azerbaijani) with a platform switcher lives
 - [Identifying users](#identifying-users)
 - [Screens and deep links](#screens-and-deep-links)
 - [Install attribution (SDK 1.2+)](#install-attribution-sdk-12)
+- [SKAdNetwork and install quality (SDK 1.2+)](#skadnetwork-and-install-quality-sdk-12)
 - [Consent](#consent)
 - [Automatic events](#automatic-events)
 - [Standard events](#standard-events)
@@ -436,6 +437,38 @@ A tracking link (`https://c.cdnsb.net/l/{slug}`, created in the “Tracking link
   }
   ```
 - **Consent.** UTM parameters and the collector's own `sb_click` are kept with analytics consent. The platform click IDs and the Apple token only with ads consent: when it is withdrawn they are removed from the queued `AppInstall` and from the stored deep link as well. Without analytics consent nothing is read or sent; when consent is given later, `AppInstall` is evaluated then. A click holds the IP address for 7 days and the rest of its data for 90 days, and is never joined to a person: the match produces a campaign, not an identity.
+
+## SKAdNetwork and install quality (SDK 1.2+)
+
+SKAdNetwork is Apple's privacy-preserving install attribution on iOS: when an ad led to the install, the **installing device itself** sends a copy of the signed postback to the app's developer — the ad network, its campaign number and the conversion value the app chose, with no identifier of the device, the user or the install. Apple's servers never call the collector. The collector receives these postbacks, the iOS SDK sets the conversion value, and the server marks installs with quality flags ([`spec/PROTOCOL.md`](spec/PROTOCOL.md), section 11). None of this changes event collection, the matching of [Install attribution](#install-attribution-sdk-12) or the wire format, and there is no new event: a key that uses none of it behaves exactly as before.
+
+- **`Info.plist` (iOS).** To receive the postbacks, the app sets `NSAdvertisingAttributionReportEndpoint` to `https://cdnsb.net` — the registrable domain (eTLD+1) of the collector's host, not `c.cdnsb.net`: Apple ignores subdomains, and the device posts to `https://cdnsb.net/.well-known/skadnetwork/report-attribution/`. The SDK has no part in that delivery; no permission or prompt is involved. Apple reads the key when the app is installed, so postbacks arrive only for installs of a build that carries it. The key must also hold the app's App Store id (the number after `id` in the App Store link, set in the key's settings of the admin panel): a postback is filed under the key that holds its app id. In React Native and Flutter the entry goes into the iOS project's `Info.plist`.
+
+  ```xml
+  <key>NSAdvertisingAttributionReportEndpoint</key>
+  <string>https://cdnsb.net</string>
+  ```
+- **Conversion value: `updateConversionValue(fine, coarse?, lockWindow?)`.** iOS only. `fine` is an integer 0–63 (any other value: the call does nothing, debug log); `coarse` is `"low"`, `"medium"` or `"high"`, optional (any other value counts as absent); `lockWindow` (default `false`) closes the current window at once, on iOS 16.1+ and only together with a coarse value. The values are passed to the OS as given — no clamping, a lower fine value is not refused — and the SDK remembers the last fine value and the highest coarse tier it has passed. Which API is called depends on the iOS version only: `updatePostbackConversionValue(_:coarseValue:lockWindow:completionHandler:)` on 16.1+ (`updatePostbackConversionValue(_:completionHandler:)` without a coarse value), `updatePostbackConversionValue(_:completionHandler:)` on 15.4–16.0, `updateConversionValue(_:)` on 14.0–15.3; nothing below iOS 14 and on tvOS, watchOS, visionOS and macOS without Catalyst. The call runs on the SDK's queue, never blocks the main thread and returns nothing; a call before `init` waits like other calls. It does not depend on analytics or ads consent or on the ATT status: it reaches the OS only, nothing is sent to the server, no event is created and the wire format does not change. On Android (`SmartBee.updateConversionValue(fine, coarse = null, lockWindow = false)`, also from Java) and in React Native / Flutter on Android the method exists and does nothing (the promise / future resolves at once).
+
+  ```swift
+  SmartBee.updateConversionValue(20, coarse: "high", lockWindow: true)   // iOS
+  ```
+
+  ```kotlin
+  SmartBee.updateConversionValue(20, "high", true)   // Android: does nothing, kept for shared code
+  ```
+
+  ```ts
+  await SmartBee.updateConversionValue(20, 'high', true);   // React Native: resolves at once on Android
+  ```
+
+  ```dart
+  await SmartBee.updateConversionValue(20, coarse: 'high', lockWindow: true);   // Flutter
+  ```
+- **Server-driven schema (`skan` in the configuration).** The key's configuration may map events to values, so that the meaning of the value is changed in the admin panel without an app update: `fine` entries (`{ "event", "value", "count"? }`: when the `count`-th accepted event of that name arrives — default the first — the fine value becomes `value`, unless a higher one has already been passed), `coarse` tiers (`low` / `medium` / `high`, each a list of event names; an accepted event raises the tier, never lowers it) and `lock_after` (an event name; its first match is passed with `lockWindow: true`, once per installation). One OS call per accepted event at most; the highest fine value and the highest tier win. The schema is evaluated on iOS 14+ from the moment it is known until 35 days after the first launch; when a schema is known and nothing has been passed yet, the SDK passes fine `0` once so that the app registers. The counters, the remembered values and the lock mark belong to the installation and survive `reset()` and consent changes. The method and the schema share the remembered values: the schema never goes below them, the method may go lower. The schema reads accepted events, so it needs analytics consent to see them; it needs neither ads consent nor the ATT permission.
+- **Registration.** Apple validates an install for SKAdNetwork only for an app that has called one of its APIs; the first call — by the method or by the schema — registers the app. Without `skan` in the configuration and without a call the SDK never calls SKAdNetwork: the app never registers, the device sends no postback and the collector's endpoint yields nothing for that app. This is the default, and it is what an app that manages SKAdNetwork itself or through another SDK needs: do not add `skan` to the key of such an app.
+- **In the panel.** Per key: verified postbacks per day, per campaign (`ad_network_id` plus the network's campaign id, or the SKAdNetwork 4 source identifier), per country (SKAdNetwork 4, only when Apple adds `country_code`), the conversion-value histogram (fine 0–63, coarse tiers, and the postbacks without a value because Apple's privacy threshold was not met), redownloads and the latest postbacks with their signature state. Every aggregate counts verified postbacks only (Apple's signature over the postback verifies); unverified ones are kept 30 days and counted apart, next to each total. The conversion value and the country are not signed: they are shown as delivered and nothing is decided from them; two verified copies of one postback that differ in those fields mark the row as a conflict. Postbacks are never joined to installs, events or users and never forwarded; the device's address is used for rate limiting only, neither stored nor logged. Retention: 365 days for verified postbacks, 30 days for unverified ones and for postbacks of an app id that is on no key. Expect a lag of days: the device sends the first postback 24–48 hours after its window closes, the later ones up to 6 days after, and retries for up to 9 days.
+- **Install quality flags.** When the server records an install it evaluates six flags and stores them with it: `cti_fast` (click-to-install under 10 seconds), `ip_burst` (at least 10 installs of the key from the same address key — the IPv4 address, the IPv6 /64 — within 24 hours, counting this one), `emulator` (`ctx.device.emulator`), `debuggable` (`ctx.app.debuggable`), `ua_mismatch` (a `referrer` match whose click cannot be the installing device: the other mobile platform, or an incompatible phone / tablet or OS version) and `old_click` (a `referrer` match whose click is older than 7 days). Flags are advisory: they never change the method, the campaign, the forwarding of `AppInstall`, the `install` object of the response or any count, and the SDK never sees them. They are set once, when the install is written, and shown per install (`GET /admin/api/installs?flag=…`) and per link (`installs_7d_flagged`, `installs_7d_by_flag`). Nothing is excluded automatically. For `ip_burst` the server keeps the install's address key for every install of every key for 7 days, as it does for clicks.
 
 ## Consent
 
