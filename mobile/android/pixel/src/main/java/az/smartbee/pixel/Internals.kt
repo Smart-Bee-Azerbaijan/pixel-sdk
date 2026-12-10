@@ -445,6 +445,10 @@ internal class RemoteConfig(
     val maxQueue: Int = 1000,
     /** SDK-nın ən son buraxılmış versiyası (`sdk_latest`); sahə yoxdursa null. */
     val sdkLatest: String? = null,
+    /** Konfiqin versiyası (`rev`, PROTOCOL.md 8): toplu cavabındakı `rev` bundan böyükdürsə konfiq vaxtından əvvəl yenilənir (8.3). */
+    val rev: Long = 0,
+    /** Event qaydaları (PROTOCOL.md 8.1), SDK-nın anladıqları, sıra ilə. */
+    val rules: List<Rule> = emptyList(),
 ) {
     /** Konfiqdə açıq şəkildə `false` verilməyibsə avtomatik event açıqdır. */
     fun auto(name: String): Boolean = auto[name] != false
@@ -492,6 +496,8 @@ internal class RemoteConfig(
                     maxBatch = (flush?.optInt("max_batch", 50) ?: 50).coerceIn(MIN_BATCH, MAX_BATCH),
                     maxQueue = (flush?.optInt("max_queue", 1000) ?: 1000).coerceIn(MIN_QUEUE, MAX_QUEUE),
                     sdkLatest = o.opt("sdk_latest") as? String,
+                    rev = (o.opt("rev") as? Number)?.toLong() ?: 0L,
+                    rules = Rules.parse(o.optJSONArray("rules"), SDK_VERSION),
                 )
             } catch (e: Exception) {
                 null

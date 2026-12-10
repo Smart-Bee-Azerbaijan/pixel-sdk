@@ -178,7 +178,7 @@ Retries differ between the platforms because the queues differ:
 - **Mobile SDKs** (the queue is on disk). After a transient response the SDK stops the current flush and waits: 5 s after the first consecutive failure, doubling each time up to 1 hour, with ±20% random jitter. For `5xx`, network errors, `408` and `429` (and `3xx`) there is no limit on the number of attempts: a batch leaves the queue only when it is accepted, when it is rejected with a final code, when the queue limits drop its events (`flush.max_queue`, and 5 MB on disk) or when consent, the kill-switch or a change of key / endpoint clears the queue. A `4xx` without a documented error code (not `408` / `429`) is bounded, so that one bad event cannot block the queue for good: when the same batch gets 3 consecutive answers of this kind, its events are sent one by one (row by row), and a single event that is still rejected this way is dropped after 5 attempts or 3 days, whichever comes first (debug log); the remaining events go on. Any other transient response or an accepted batch in between restarts the count of 3. A `Retry-After` header given in whole seconds is applied to any transient response: the value is clamped to 1–3600 s and a positive jitter of 0–20% is added. A forced flush (the app goes to the background, a manual `flush()`) ignores the backoff delay but not the `Retry-After` delay. The failure counter is reset by an accepted or finally rejected batch.
 - **Web tracker** (the queue is in memory). A batch is sent at most 6 times: the first attempt and 5 retries, after 5, 10, 20, 40 and 80 s with ±20% random jitter; after the last failed attempt it is deleted (if that attempt ended with a network error, the batch is offered once to `sendBeacon` first). `Retry-After` (seconds or an HTTP date) is read only on `408` / `429`, is clamped to 1–300 s, has no jitter and pauses all batches, which are then resumed one second apart. Batches waiting for a retry live only as long as the page: when the page is hidden or closed they are handed to `sendBeacon` together with the queue (the newest events, up to 60 KB; the rest goes out as an ordinary request). The number of events waiting for a retry is limited to `flush.max_queue`: when it is exceeded, the oldest waiting batch is dropped. Withdrawing analytics consent deletes the waiting batches too.
 - The server drops individual invalid events, accepts the rest and returns `200`. It returns `400` only if the batch envelope (`v`, `key`, JSON) is invalid.
-- The body of a successful response has the form `{"ok":true,"accepted":n,"rejected":n,"duplicates":n}` and is for debugging only: the SDK does not rely on these counts. The `error` code of a rejection response, however, is part of the contract (below).
+- The body of a successful response has the form `{"ok":true,"accepted":n,"rejected":n,"duplicates":n,"rev":n}`. The counts are for debugging only: the SDK does not rely on them. `rev` is the key's current configuration revision (8); SDK 1.2+ uses it to refresh the configuration early (8.3). The `error` code of a rejection response, however, is part of the contract (below).
 - The server deduplicates by `id`, so resending the same batch is safe.
 - The dedup space is per key and is shared across all platforms: if the same custom `id` (for example `order:A-1001`) is sent from both the site and the app within the dedup window, only the first one is stored.
 - Server and SDK 1.2+: when the batch contained an `AppInstall` that the server attributed to a tracking link click (section 10), the successful response also carries `"install": { "click_id", "method", "deep_link", "campaign" }`. SDKs that do not know the field ignore it; SDKs 1.2+ use it for the deferred deep link and the first-touch campaign (10.5).
@@ -431,10 +431,10 @@ The `GET /v1/{key}/config` response and the configuration inside the web script 
 | `sample` | 0–1. Sampling is done per `anon_id`, so that a user is either fully included or fully left out. |
 | `ttl_s` | The mobile SDK does not refresh the configuration more often than this interval. |
 | `sdk_latest` | The latest released version of the mobile SDK; when the server knows it, it adds it to the configuration of every key (the key is one for all platforms). It is not present in the configuration inside the web script. If the SDK's own version is older than this, it writes a warning once in debug mode; it does not affect behaviour. The field may be absent. |
-| `auto` | Switches for the automatic events. Web: `page_view` (if `false`, SPA navigations are not counted either), `spa`, `forms`, `outbound`, `contact_links`. Mobile: `lifecycle`, `screens`, `deeplinks`. The SDK ignores a switch it does not recognise. |
+| `auto` | Switches for the automatic events. Web: `page_view` (if `false`, SPA navigations are not counted either), `spa`, `forms`, `outbound`, `contact_links`. Mobile: `lifecycle`, `screens`, `deeplinks`; SDK 1.2+ also the data-source switches of 8.2. The SDK ignores a switch it does not recognise. |
 | `blocked_events` | Events with these names are dropped in the SDK. |
 | `flush` | Parameters of the queue. When `max_queue` is exceeded, the oldest events are dropped. `interval_s` applies only to the mobile SDKs: the web tracker sends the queue every half second and when the page is closed. In the mobile SDKs the on-disk queue is additionally limited to 5 MB (the UTF-8 size of the stored contexts and events); beyond that the oldest events are dropped as well. |
-| `rules` | No-code event rules. Their format will be described in phase 6. The SDK skips a rule type it does not recognise. |
+| `rules` | Event rules (8.1, SDK 1.2+): drop, rename, parameters, derived events, per-event sampling — applied on the device. The SDK skips a rule it does not recognise. |
 | `skan` | SDK 1.2+, iOS only: the server-driven SKAdNetwork conversion-value schema (`fine`, `coarse`, `lock_after`), see 11.3. Absent when the key has none; not present in the configuration inside the web script. Validated as described in 11.3. |
 
 The server validates the configuration before distributing it:
@@ -446,6 +446,69 @@ The server validates the configuration before distributing it:
 - `consent_default`, `auto` and `flush` are always given in full (members that are not supplied take the default value).
 
 The mobile SDK requests the configuration with `If-None-Match` and stores it on disk. If the configuration has not been received, the SDK works with the default values and keeps events in the queue.
+
+### 8.1 Event rules (SDK 1.2+)
+
+The `rules` list changes what the installed apps send without a new SDK release: drop an event, rename it, add or remove parameters, derive an additional event, keep an event on a fraction of the installations. The rules are part of the key's configuration (edited in the admin panel, validated by the server), reach the devices with it (8.3) and run on the device, in the SDK.
+
+They apply to every `track` event the SDK is about to queue — the events of the app's code and the automatic ones (`AppOpen`, `ScreenView`, `DeepLinkOpen`, `AppInstall`, …) — and never to `identify`. They run after the event name has been validated and before `blocked_events`, sampling and the cleaning of 6.1: `blocked_events` is decided on the final name, and every parameter a rule writes is cleaned exactly like a parameter written by the app, so a rule cannot make the SDK send what 6.1 removes. The conversion schema (11.3) sees the final events. The web tracker does not run rules yet (it is updated on the server anyway), so the list is not present in the configuration inside the web script; SDKs older than 1.2.0 ignore the list (9.1).
+
+```json
+{ "id": "big-order", "type": "emit", "min_sdk": "1.2.0",
+  "when": { "event": "Purchase", "platform": ["android", "ios"], "prop": { "value": { "gte": 100 }, "currency": { "in": ["AZN", "USD"] } } },
+  "name": "BigPurchase", "copy_props": true, "props": { "tier": "high" } }
+```
+
+| Member | Required | Meaning |
+|---|---|---|
+| `id` | yes | `^[A-Za-z0-9_.:-]{1,64}$`; an integer is read as its decimal text. Unique in the list (a repeated id keeps the first rule). Written as `rule_id` into the events a rule emits. |
+| `type` | yes | `drop`, `rename`, `set`, `unset`, `move`, `sample` or `emit` (below). |
+| `when` | no | The condition (below). Absent: the rule matches every event. |
+| `min_sdk` | no | `x.y.z`: the SDK skips the rule when its own version is older, so a rule can rely on the behaviour of a newer SDK. |
+
+| `type` | Members | Effect |
+|---|---|---|
+| `drop` | — | The event is not sent. Later rules do not run for it; events emitted by earlier rules stay. |
+| `rename` | `to` (event name, 5.2) | The event gets the name `to`; later rules see the new name. |
+| `set` | `props` (object of 1–20 constants), `keep` (boolean, default `false`) | Writes the constants into `props` (creating it when the event has none). A constant is a string of at most 256 characters, a number or a boolean. With `keep: true` a parameter that exists is not overwritten. |
+| `unset` | `props` (list of 1–20 keys) | Removes these parameters. |
+| `move` | `from`, `to` (keys) | Moves the value of `from` to `to` (overwriting `to`); nothing happens when `from` is absent. |
+| `sample` | `rate` (0–1) | Keeps the event only on a stable fraction of the installations: when `fraction(anon_id + "\|" + id) < rate`, with the FNV-1a function of the key-level `sample` (8) and `id` the rule's id as text. Otherwise the event is dropped like with `drop`. |
+| `emit` | `name` (event name), `props` (object of 0–20 constants, optional), `copy_props` (boolean, default `false`) | Queues an additional event named `name` after the matched one: with the parameters of the matched event (as they are at that point) when `copy_props` is `true`, then the constants. It has `origin: "rule"`, `rule_id`, a new `id`, the same `ts`, `session_id`, `user_id` and `screen`, and the next `seq`. Rules do not run on it (no cascades); `blocked_events`, sampling and cleaning do. At most 10 events are emitted per matched event; further `emit` rules are ignored. |
+
+Parameter keys in `set`, `unset`, `move` and `when.prop` are top-level keys of `props`: `^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}$`.
+
+The condition `when` is an object; every member given must hold:
+
+| Member | Value | Holds when |
+|---|---|---|
+| `event` | a name or a list of at most 50 names | the event's current name is one of them. |
+| `platform` | `android`, `ios`, `web` or a list of them | the SDK runs on one of them. |
+| `origin` | `code` or `auto` | the event comes from the app's code / is an automatic event of the SDK. |
+| `prop` | object: key → one operator (at most 10 keys) | every operator holds for the parameter of that name (top level of `props`). |
+
+Operators, exactly one per key: `{"eq": v}` (equal: strings and booleans exactly, numbers numerically — `1` equals `1.0`; a number never equals a string), `{"in": [v, …]}` (at most 50 values, each compared like `eq`), `{"exists": true | false}`, `{"gt" | "gte" | "lt" | "lte": n}` (the parameter is a number and compares so; a string is not converted), `{"prefix": "s"}` (the parameter is a string starting with `s`). A missing parameter (or `null`) holds only for `exists: false`.
+
+Rules run in the order of the list. The first `drop` (or a `sample` that drops) ends the processing of the event. Limits: 200 rules, each at most 4 KB of JSON.
+
+**Validation.** The server checks every rule against this section: the admin API rejects a bad list (`400 bad_rules`, with the path of the first problem), and when distributing it drops a rule it would not accept (8, "invalid elements are removed"), so an invalid rule never reaches a device. The SDK is tolerant in the same direction: it skips — entirely — a rule with an unknown `type`, an unknown `when` member or operator, two operators on one key, an invalid or missing member, or a `min_sdk` it does not reach; a skipped rule never applies partially. Shared vectors: [vectors/rules.json](vectors/rules.json) — every SDK must produce the same events from the same rules; the reference implementation is [rules.mjs](rules.mjs).
+
+### 8.2 Data-source switches (`auto`, SDK 1.2+)
+
+Besides the automatic events, `auto` carries switches for the data the mobile SDK reads from the device. All default to `true`; `false` turns the source off remotely, on every installation, with the next configuration (8.3). An SDK that does not know a switch ignores it (8).
+
+| Switch | Platform | `false` means |
+|---|---|---|
+| `install_referrer` | Android | The Play install referrer (10.2) is not read; `AppInstall` carries no referrer and no referrer campaign, and the install is not attributed by it. |
+| `ads_token` | iOS | The AdServices attribution token (10.3) is not requested and not sent. |
+| `deferred_link` | both | The `install.deep_link` of the response (10.5) is ignored: nothing is stored and `onDeferredDeepLink` is never called. |
+| `conversion` | iOS | The SKAdNetwork schema (11.3) is not evaluated and the SDK does not register the app by itself; an explicit `updateConversionValue` call still works. |
+| `ads_id` | both | The advertising identifier (GAID / IDFA, 7.1) is never read, whatever the consent and the ATT status — like the app option `collectAdvertisingId(false)`. |
+| `network` | both | `ctx.network` (5.4) is not collected. |
+
+### 8.3 How fast a change reaches the devices
+
+The mobile SDK fetches the configuration at start when the cached one is older than `ttl_s`. SDK 1.2+ also reads `rev` from the successful response of `POST /v1/e` (5.6): when it is greater than the `rev` of the configuration it holds, the SDK fetches the configuration right after that flush, ignoring `ttl_s` (at most once a minute). So a change applies to an active installation within one flush interval (`flush.interval_s`, 30 s by default) and to an idle one at its next start. The request carries the SDK's platform and version (`GET /v1/{key}/config?sdk=ios&v=1.2.0`); the server ignores them today and may use them later to tailor the answer (then the `ETag` varies with them).
 
 ## 9. Compatibility rules
 

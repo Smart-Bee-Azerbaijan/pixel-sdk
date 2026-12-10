@@ -6,6 +6,10 @@ import Foundation
 final class Core {
     static let originCode = "code"
     static let originAuto = "auto"
+    /// Uzaq qaydanın törətdiyi event (PROTOCOL.md 5.5, 8.1).
+    static let originRule = "rule"
+    /// Toplu cavabının `rev`-i ilə tətiklənən konfiq yeniləməsi bundan tez təkrarlanmır (PROTOCOL.md 8.3).
+    static let revRefreshMs: Int64 = 60_000
     static let maxEventBytes = 32_000
     static let maxBodyBytes = 450_000
     static let maxBatchesPerFlush = 20
@@ -192,6 +196,10 @@ final class Core {
     private var holdUntil: Int64 = 0
     private var configFailures = 0
     private var configRetryAt: Int64 = 0
+    /// Toplu cavabının `rev`-i ilə son tətiklənmiş konfiq yeniləməsinin vaxtı (0: heç olmayıb) və göndəriş bitəndə
+    /// yeniləmənin gözlədiyi nişanı (bax `noteRevision`, `flush`).
+    private var lastRevRefreshAt: Int64 = 0
+    private var revRefresh = false
     private var lastLink: String?
     private var lastLinkAt: Int64 = 0
     private var started = false
@@ -268,6 +276,10 @@ final class Core {
     /// Reklam razılığı var (və çağıran axında geri alınmayıb). İzləmə icazəsindən (ATT) asılı deyil: Apple Search Ads
     /// nişanı (`ads_token`) yalnız buna bağlıdır, cihaz identifikatorları və klik ID-ləri isə `adState().eligible`-ə.
     private var adsConsent: Bool { return ads && !gate.adsDenied }
+
+    /// Reklam identifikatoru (IDFA) və ATT vəziyyəti oxuna bilər: tətbiqin `collectAdvertisingId` seçimi açıqdır və konfiqin
+    /// `auto.ads_id` açarı söndürülməyib (PROTOCOL.md 8.2; açar seçimin `false` dəyəri kimi işləyir).
+    private var adIdAllowed: Bool { return collectAdId && config.auto("ads_id") }
 
     private func log(_ message: String) {
         if options.debug { env.log(message) }
@@ -526,11 +538,11 @@ final class Core {
         } else {
             // İlk açılış: Apple Search Ads atribusiya nişanı (iOS 14.3+, PROTOCOL.md 10.3) `AppInstall` ilə yalnız reklam
             // razılığı olanda gedir; izləmə icazəsindən (ATT) asılı deyil (Apple onu icazəsiz verir, cihaz identifikatoru
-            // deyil). Razılıq yoxdursa nişan heç oxunmur. Adı «token» qaydası ilə atılmasın deyə `props` təmizləməsindən
-            // sonra əlavə olunur (bax `track`); göndərişə qədər razılıq geri alınsa klik ID-ləri kimi növbədən də silinir
-            // (bax `scrubQueue`, `withoutClickIds`).
+            // deyil). Razılıq yoxdursa və ya konfiqin `auto.ads_token` açarı söndürülübsə (PROTOCOL.md 8.2) nişan heç
+            // oxunmur. Adı «token» qaydası ilə atılmasın deyə `props` təmizləməsindən sonra əlavə olunur (bax `track`);
+            // göndərişə qədər razılıq geri alınsa klik ID-ləri kimi növbədən də silinir (bax `scrubQueue`, `withoutClickIds`).
             var system: [String: Any]?
-            if adsConsent, let raw = env.attributionToken() {
+            if adsConsent, config.auto("ads_token"), let raw = env.attributionToken() {
                 let token = Util.text(raw, limit: Core.maxAdsTokenLength)
                 if !token.isEmpty { system = [Core.adsTokenProp: token] }
             }
@@ -550,12 +562,31 @@ final class Core {
             log("invalid event name")
             return
         }
+        // Event qaydaları (PROTOCOL.md 8.1): ad yoxlanandan sonra, `blocked_events`, seçmə və 6.1 təmizləməsindən əvvəl,
+        // tətbiqin xam parametrləri üzərində. Nəticə növbə sırası ilə: event özü (atılmayıbsa), sonra törəmə eventlər —
+        // hamısı eyni `ts` ilə. Qayda yoxdursa event olduğu kimi keçir.
+        let outcome = Rules.apply(config.rules, name: name, props: Rules.rawProps(props), origin: origin, anonId: anonId)
+        let now = at ?? env.now()
+        if let source = outcome.source {
+            queueTracked(source, eventId: eventId, origin: origin, at: now, system: system)
+        }
+        for emitted in outcome.emitted {
+            queueTracked(emitted, eventId: nil, origin: Core.originRule, at: now, system: nil)
+        }
+    }
+
+    /// Qaydalardan çıxmış bir eventi növbəyə qoyur (PROTOCOL.md 8.1): `blocked_events` son ada baxır, konversiya sxemi son
+    /// eventi görür, sonra açar üzrə seçmə, qurulma və parametrlərin 6.1 təmizləməsi — qaydanın yazdığı parametr tətbiqin
+    /// yazdığı kimi təmizlənir. `eventId` və `system` (`ads_token`) yalnız mənbə eventə aiddir; törəmə eventin `origin`-i
+    /// `rule`, `rule_id`-si qaydanın ID-sidir, ID-si yenidir, `seq`-i növbətidir.
+    private func queueTracked(_ produced: Rules.Produced, eventId: String?, origin: String, at: Int64, system: [String: Any]?) {
+        let name = produced.name
         if config.blockedEvents.contains(name) { return }
-        // Qəbul olunmuş event (ad yoxlaması, `blocked_events`, analitika razılığı): konversiya sxemi onu seçmədən asılı
-        // olmayaraq görür — dəyər bu cihaz haqqındadır, seçmə haqqında yox (PROTOCOL.md 11.3).
+        // Qəbul olunmuş event (ad yoxlaması, qaydalar, `blocked_events`, analitika razılığı): konversiya sxemi onu seçmədən
+        // asılı olmayaraq görür — dəyər bu cihaz haqqındadır, seçmə haqqında yox (PROTOCOL.md 11.3).
         conversionEvent(name)
         if sampledOut() { return }
-        var event = base(type: "track", origin: origin, at: at)
+        var event = base(type: "track", origin: origin, at: at, ruleId: produced.ruleId)
         event["name"] = name
         if let eventId = eventId {
             if Util.isValidId(eventId) {
@@ -567,7 +598,7 @@ final class Core {
         // Mətn dəyəri ünvandırsa ünvan kimi təmizlənir: konfiqin `strip_params` siyahısı ilə; klik ID-ləri yalnız toplu
         // reklama yararlı olanda (reklam razılığı və izləmə icazəsi var, bax `adState`) qalır.
         let adsOn = adState().eligible
-        var cleaned = Util.cleanObject(props, log: log, extra: config.stripParams, ads: adsOn)
+        var cleaned = Util.cleanObject(Rules.cleanable(produced.props), log: log, extra: config.stripParams, ads: adsOn)
         if let system = system, !system.isEmpty {
             var merged = cleaned ?? [:]
             for (field, value) in system { merged[field] = value }
@@ -744,7 +775,8 @@ final class Core {
         }
         store.put(Keys.installMethod, method)
         let state = adState()
-        if let raw = install["deep_link"] as? String, !raw.isEmpty {
+        // `auto.deferred_link` söndürülübsə keçid nə saxlanır, nə verilir (PROTOCOL.md 8.2); kampaniya yenə yazılır.
+        if config.auto("deferred_link"), let raw = install["deep_link"] as? String, !raw.isEmpty {
             if raw.utf16.count > Util.maxUrlLength {
                 log("deferred deep link is longer than \(Util.maxUrlLength) characters, ignored")
             } else {
@@ -807,9 +839,9 @@ final class Core {
     /// Saxlanmış keçidi dinləyiciyə bir dəfə verir: dəyər çağırışdan əvvəl silinir, ona görə heç vaxt iki dəfə verilmir
     /// (`reset`, razılığın dəyişməsi və ya yeni proses onu geri qaytarmır). Toplu bu an reklama yararlı deyilsə (izləmə
     /// icazəsi saxlanandan sonra geri alınıb) klik ID-ləri verilməzdən əvvəl çıxır. SDK növbəsində çağırılır; əsas axına
-    /// keçidi `SmartBee` edir.
+    /// keçidi `SmartBee` edir. `auto.deferred_link` söndürülübsə dinləyici çağırılmır (PROTOCOL.md 8.2).
     private func deliverDeferredLink() {
-        guard started, let listener = linkListener, var link = store.get(Keys.installLink) else { return }
+        guard started, config.auto("deferred_link"), let listener = linkListener, var link = store.get(Keys.installLink) else { return }
         let method = store.get(Keys.installMethod) ?? ""
         store.remove(Keys.installLink)
         if !adState().eligible { link = Util.stripClickIds(link, extraStrip: config.stripParams) }
@@ -946,9 +978,10 @@ final class Core {
     /// 0-dan başlayır (ondan əvvəl qəbul olunmuş eventlər sayılmır), sxemdən çıxan adın sayğacı silinir (qayıdanda yenə
     /// 0-dan). `skan` olmayan konfiq adsız sxemdir: bütün sayğaclar silinir. Qalan vəziyyətə (son dəyərlər, qeydiyyat,
     /// kilid) toxunulmur: onlar quraşdırmanındır, sxemin yox. 35 günlük pəncərə bağlanandan sonra sayğaclara heç
-    /// toxunulmur (nə yaranır, nə silinir): sxem artıq qiymətləndirilmir.
+    /// toxunulmur (nə yaranır, nə silinir): sxem artıq qiymətləndirilmir. `auto.conversion` söndürülübsə sxem
+    /// qiymətləndirilmir (PROTOCOL.md 8.2).
     private func conversionSchemaReceived() {
-        guard caller.available, conversionWindowOpen() else { return }
+        guard config.auto("conversion"), caller.available, conversionWindowOpen() else { return }
         var counters: [String: Int] = [:]
         for name in config.skan?.countedNames ?? [] { counters[name] = conversion.counters[name] ?? 0 }
         if counters == conversion.counters { return }
@@ -958,9 +991,10 @@ final class Core {
 
     /// Sxemli konfiq məlumdur, amma hələ heç nə keçirilməyib (nə sxem, nə metod): tətbiq qeydiyyatdan keçsin, SKAdNetwork 3
     /// taymeri işə düşsün və ilk pəncərə işlənsin deyə kobud dəyərsiz incə `0` bir dəfə keçirilir. Sxemsiz konfiqdə SDK
-    /// SKAdNetwork-ü yalnız metod çağırılanda çağırır.
+    /// SKAdNetwork-ü yalnız metod çağırılanda çağırır. `auto.conversion` söndürülübsə SDK özü qeydiyyatdan keçmir
+    /// (PROTOCOL.md 8.2).
     private func registerConversion() {
-        guard config.skan != nil, !conversion.registered, caller.available, conversionWindowOpen() else { return }
+        guard config.auto("conversion"), config.skan != nil, !conversion.registered, caller.available, conversionWindowOpen() else { return }
         passConversion(fine: 0, coarse: nil, lock: false, source: "registration")
     }
 
@@ -970,9 +1004,10 @@ final class Core {
     /// qaldırmayan uyğunluq heç nə keçirmir, ilk `lock_after` uyğunluğu isə indiki dəyərləri `lockWindow: true` ilə keçirir
     /// (quraşdırmada bir dəfə; sonrakı uyğunluqlar adidir). Kilid yalnız kobud dəyərlə keçirilə bilir (Apple-ın üç
     /// arqumentli çağırışı): hələ heç bir pillə yoxdursa uyğunluq kilidi işlətmir və heç nə keçirmir — kilid pillə
-    /// yaranandan sonrakı ilk uyğunluğa qalır. Bir event üçün ən çox bir OS çağırışı.
+    /// yaranandan sonrakı ilk uyğunluğa qalır. Bir event üçün ən çox bir OS çağırışı. `auto.conversion` söndürülübsə heç
+    /// nə etmir (PROTOCOL.md 8.2); açıq `updateConversionValue` çağırışı buradan keçmir və işləyir.
     private func conversionEvent(_ name: String) {
-        guard let schema = config.skan, caller.available, conversionWindowOpen() else { return }
+        guard config.auto("conversion"), let schema = config.skan, caller.available, conversionWindowOpen() else { return }
         var matched = false
         var fineValue: Int?
         var countersChanged = false
@@ -1077,7 +1112,8 @@ final class Core {
         return next
     }
 
-    private func base(type: String, origin: String, at: Int64?) -> [String: Any] {
+    /// `ruleId`: eventi törədən qaydanın ID-si (`origin: rule`, PROTOCOL.md 5.5); mənbə eventlər üçün nil.
+    private func base(type: String, origin: String, at: Int64?, ruleId: String? = nil) -> [String: Any] {
         let clock = env.now()
         let now = at ?? clock
         let sessionId = session(now, clock: clock)
@@ -1091,6 +1127,7 @@ final class Core {
         ]
         if let userId = userId { event["user_id"] = userId }
         if origin != Core.originCode { event["origin"] = origin }
+        if let ruleId = ruleId { event["rule_id"] = ruleId }
         if let screenName = screenName { event["screen"] = ["name": screenName] }
         return event
     }
@@ -1100,12 +1137,12 @@ final class Core {
     /// App Tracking Transparency vəziyyətinin `authorized` olması deməkdir; icazə verilməyibsə, soruşulmayıbsa və ya
     /// vəziyyət oxunmursa toplu yararsızdır. ATT olmayan sistemdə (iOS 13) razılıq kifayətdir.
     ///
-    /// `collectAdvertisingId = false`: nə IDFV, nə IDFA, nə də ATT vəziyyəti oxunur; icazə məlum olmadığından
-    /// ATT tələb olunan sistemdə toplu reklama yararsız sayılır.
+    /// `collectAdvertisingId = false` (və ya konfiqin `auto.ads_id` açarı söndürülüb, bax `adIdAllowed`): nə IDFV, nə IDFA,
+    /// nə də ATT vəziyyəti oxunur; icazə məlum olmadığından ATT tələb olunan sistemdə toplu reklama yararsız sayılır.
     /// Vəziyyət hər çağırışda sistemdən yenidən oxunur, ona görə köhnə icazə ilə alınmış dəyər saxlanmır.
     private func adState() -> AdState {
         guard ads, !gate.adsDenied else { return AdState(eligible: false, status: nil, idfa: nil) }
-        guard collectAdId else { return AdState(eligible: !env.attRequired(), status: nil, idfa: nil) }
+        guard adIdAllowed else { return AdState(eligible: !env.attRequired(), status: nil, idfa: nil) }
         let info = env.advertising(includeId: true)
         var status: String?
         var authorized = !env.attRequired()
@@ -1121,7 +1158,7 @@ final class Core {
     /// olunur: icazə yoxdursa `ids` yalnız ondan ibarətdir.
     private func identifiers(_ base: Any?, _ state: AdState) -> [String: Any]? {
         var ids: [String: Any] = [:]
-        if state.eligible, collectAdId {
+        if state.eligible, adIdAllowed {
             ids = base as? [String: Any] ?? [:]
             // Bu iki sahə yalnız aşağıdakı qayda ilə yazılır, cihaz kontekstindən gələn dəyər nəzərə alınmır.
             ids["idfa"] = nil
@@ -1187,6 +1224,8 @@ final class Core {
 
     private func context() -> String {
         var ctx = Util.clampContext(env.deviceContext())
+        // `auto.network` söndürülübsə şəbəkə məlumatı (`ctx.network`) göndərilmir (PROTOCOL.md 8.2).
+        if !config.auto("network") { ctx["network"] = nil }
         let state = adState()
         if state.eligible { adRows = true }
         ctx["platform"] = "ios"
@@ -1249,6 +1288,31 @@ final class Core {
     /// `force` bu fasiləni nəzərə almır (arxa fona keçid, əl ilə flush), serverin `Retry-After` tələbini isə almır.
     func flush(force: Bool = false) {
         guard started else { return }
+        send(force: force)
+        // Qəbul cavabının `rev`-i tutulan konfiqdən yenidirsə konfiq göndərişdən dərhal sonra, `ttl_s`-ə baxmadan yenilənir
+        // (PROTOCOL.md 8.3; ən çox dəqiqədə bir, bax `noteRevision`).
+        if revRefresh {
+            revRefresh = false
+            refreshConfig(force: true)
+        }
+    }
+
+    /// Qəbul cavabındakı `rev` (PROTOCOL.md 5.6, 8.3): tutulan konfiqin versiyasından böyükdürsə göndəriş bitəndə konfiq
+    /// yenilənir (`flush`). Dəqiqədə ən çox bir dəfə: server köhnə konfiqi verməyə davam etsə də dövr yaranmır.
+    private func noteRevision(_ body: String) {
+        guard haveConfig, body.contains("\"rev\""), let response = Util.parseObject(body),
+              let rev = Util.int(response["rev"]), rev > config.rev else { return }
+        let now = env.now()
+        if lastRevRefreshAt != 0 {
+            let since = now.subtractingReportingOverflow(lastRevRefreshAt)
+            if !since.overflow, since.partialValue >= 0, since.partialValue < Core.revRefreshMs { return }
+        }
+        lastRevRefreshAt = now
+        revRefresh = true
+    }
+
+    /// `flush`-un göndəriş dövrü (bax orada).
+    private func send(force: Bool) {
         if disk.unsaved { disk.retrySave() }
         let now = env.now()
         if undecided || keyOff {
@@ -1379,8 +1443,12 @@ final class Core {
                 let code = result.error ?? ""
                 log("batch rejected (\(result.status) \(code)), dropped \(built.sent.count) events")
             case .accepted:
-                // Server toplunun `AppInstall`-ını klikə bağlayıbsa cavab `install` obyekti daşıyır (PROTOCOL.md 5.6, 10.5).
-                if let body = result.body { handleInstall(body) }
+                // Server toplunun `AppInstall`-ını klikə bağlayıbsa cavab `install` obyekti daşıyır (PROTOCOL.md 5.6, 10.5);
+                // `rev` konfiqin indiki versiyasıdır (8.3).
+                if let body = result.body {
+                    handleInstall(body)
+                    noteRevision(body)
+                }
             }
             // Qəbul olundu və ya qəti rədd edildi: təkrar göndərilmir.
             failures = 0
@@ -1510,7 +1578,7 @@ final class Core {
         guard ctx.contains("\"ids\""), var object = Util.parseObject(ctx), var ids = object["ids"] as? [String: Any] else {
             return ctx
         }
-        if !collectAdId {
+        if !adIdAllowed {
             object["ids"] = nil
             return Util.jsonString(object) ?? "{\"platform\":\"ios\"}"
         }
@@ -1659,7 +1727,9 @@ final class Core {
                 if haveConfig, fetchedAt != 0, !age.overflow, age.partialValue >= 0, age.partialValue < config.ttlMs { return }
             }
         }
-        let result = transport.get(url: endpoint + "/v1/" + key + "/config", etag: haveConfig ? disk.get(Keys.configEtag) : nil)
+        // Sorğu SDK-nın platformasını və versiyasını daşıyır (PROTOCOL.md 8.3); server bu gün onları nəzərə almır.
+        let url = endpoint + "/v1/" + key + "/config?sdk=ios&v=" + pixelSdkVersion
+        let result = transport.get(url: url, etag: haveConfig ? disk.get(Keys.configEtag) : nil)
         if result.status == 200, let body = result.body, let parsed = RemoteConfig.parse(body) {
             config = parsed
             bind()

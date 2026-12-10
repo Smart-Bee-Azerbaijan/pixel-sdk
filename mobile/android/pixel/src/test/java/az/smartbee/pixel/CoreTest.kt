@@ -557,7 +557,8 @@ class CoreTest {
         val core = rig.core()
         core.refreshConfig()
         assertEquals(1, rig.transport.configCalls)
-        assertEquals("https://c.cdnsb.net/v1/$KEY/config", rig.transport.urls.last())
+        // Sorğu SDK-nın platformasını və versiyasını daşıyır (PROTOCOL.md 8.3).
+        assertEquals("https://c.cdnsb.net/v1/$KEY/config?sdk=android&v=$SDK_VERSION", rig.transport.urls.last())
         core.refreshConfig()
         assertEquals("ttl bitməyib", 1, rig.transport.configCalls)
 

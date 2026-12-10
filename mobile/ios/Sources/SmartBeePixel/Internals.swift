@@ -305,6 +305,11 @@ struct RemoteConfig {
     var sdkLatest: String?
     /// SKAdNetwork konversiya dəyəri sxemi (`skan`, PROTOCOL.md 11.3); konfiqdə yoxdursa və ya obyekt deyilsə nil.
     var skan: ConversionSchema?
+    /// Konfiqin versiyası (`rev`, PROTOCOL.md 8); yoxdursa 0. Toplu cavabındakı `rev` bundan böyükdürsə konfiq
+    /// `ttl_s`-i gözləmədən yenilənir (8.3).
+    var rev: Int64 = 0
+    /// Event qaydaları (`rules`, PROTOCOL.md 8.1): SDK-nın anladığı qaydalar, siyahı sırası ilə (bax `Rules.parse`).
+    var rules: [Rule] = []
 
     // Serverdən gələn dəyərlərin təhlükəsiz hədləri (Android ilə eynidir): səhv və ya zərərli konfiq cihazı
     // saniyədə bir sorğuya, tək eventlik toplulara və ya hədsiz növbəyə məcbur edə bilməz.
@@ -361,6 +366,8 @@ struct RemoteConfig {
             if let v = Util.int(flush["max_queue"]) { config.maxQueue = Int(clamp(v, minQueue, maxQueueLimit)) }
         }
         config.skan = ConversionSchema.parse(o["skan"])
+        if let v = Util.int(o["rev"]), v >= 0 { config.rev = v }
+        config.rules = Rules.parse(o["rules"], sdkVersion: pixelSdkVersion)
         return config
     }
 }
@@ -956,7 +963,8 @@ enum Util {
         return number.boolValue
     }
 
-    private static func isBool(_ number: NSNumber) -> Bool {
+    /// Əsl JSON boolean (CFBoolean); 0 və 1 ədədləri deyil. `Rules` də işlədir.
+    static func isBool(_ number: NSNumber) -> Bool {
         return CFGetTypeID(number) == CFBooleanGetTypeID()
     }
 

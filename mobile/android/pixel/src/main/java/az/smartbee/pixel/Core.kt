@@ -74,6 +74,10 @@ internal class Core(
     private var holdUntil = 0L
     private var configFailures = 0
     private var configRetryAt = 0L
+
+    /** Toplu cavabının `rev`-i konfiqdən yenidir: göndəriş bitəndə konfiq yenilənəcək (PROTOCOL.md 8.3); son belə yeniləmənin vaxtı. */
+    private var revStale = false
+    private var revRefreshAt = 0L
     private var started = false
     private var updateNoticed = false
     private var lastLink: String? = null
@@ -356,14 +360,29 @@ internal class Core(
             log("invalid event name: $name")
             return
         }
+        // Qaydalar (PROTOCOL.md 8.1) ad yoxlanandan sonra, `blocked_events`, nümunələmə və 6.1 təmizliyindən əvvəl işləyir:
+        // xam xüsusiyyətlər üzərində. Nəticə növbə sırası ilə: eventin özü (atılmayıbsa), sonra `emit` eventləri.
+        val outcome = Rules.apply(config.rules, name, sized(props), origin, anonId)
+        // Yaradılan eventlər mənbə ilə eyni `ts` daşıyır (sıra `seq` ilə).
+        val ts = at ?: env.now()
+        outcome.source?.let { queueTracked(it.name, it.props, eventId, origin, ts, system, null) }
+        for (e in outcome.emitted) queueTracked(e.name, e.props, null, ORIGIN_RULE, ts, null, e.ruleId)
+    }
+
+    /**
+     * Qaydalardan çıxmış bir `track` eventini qurur və növbəyə qoyur: `blocked_events` son ada baxır, nümunələmə, sonra
+     * xüsusiyyətlər tətbiqin xüsusiyyətləri kimi təmizlənir (qayda 6.1-in sildiyini göndərə bilmir). `eventId` və `system`
+     * yalnız mənbə eventə aiddir; `ruleId` yalnız `emit` eventinə (`origin: rule`, `rule_id`).
+     */
+    private fun queueTracked(name: String, props: Map<String, Any?>?, eventId: String?, origin: String, at: Long, system: Map<String, String>?, ruleId: String?) {
         if (config.blockedEvents.contains(name) || sampledOut()) return
-        val event = base("track", origin, at)
+        val event = base("track", origin, at, ruleId)
         event.put("name", name)
         if (eventId != null) {
             if (Util.ID_RE.matches(eventId)) event.put("id", eventId) else log("invalid eventId, a generated id is used instead")
         }
         // Mətn dəyəri ünvandırsa ünvan kimi təmizlənir: konfiqin `strip_params` siyahısı və reklam razılığı ilə.
-        var out = Util.cleanObject(sized(props), ::log, config.stripParams, ads && !gate.adsDenied)
+        var out = Util.cleanObject(props, ::log, config.stripParams, ads && !gate.adsDenied)
         if (!system.isNullOrEmpty()) {
             if (out == null) out = JSONObject()
             for ((key, value) in system) out.put(key, value)
@@ -593,7 +612,8 @@ internal class Core(
         return next
     }
 
-    private fun base(type: String, origin: String, at: Long?): JSONObject {
+    /** `ruleId`: qaydanın yaratdığı eventdə (`origin: rule`) `rule_id` sahəsi (PROTOCOL.md 5.5). */
+    private fun base(type: String, origin: String, at: Long?, ruleId: String? = null): JSONObject {
         val clock = env.now()
         val now = at ?: clock
         val sessionId = session(now, clock)
@@ -606,6 +626,7 @@ internal class Core(
         event.put("seq", nextSeq())
         userId?.let { event.put("user_id", it) }
         if (origin != ORIGIN_CODE) event.put("origin", origin)
+        ruleId?.let { event.put("rule_id", it) }
         screenName?.let { event.put("screen", JSONObject().put("name", it)) }
         return event
     }
@@ -689,6 +710,8 @@ internal class Core(
 
     private fun context(): String {
         val ctx = Util.clampContext(env.deviceContext())
+        // Uzaq açar (PROTOCOL.md 8.2 `network`): söndürülübsə şəbəkə məlumatı toplanmır.
+        if (!config.auto("network")) ctx.remove("network")
         ctx.put("platform", "android")
         ctx.put("consent", JSONObject().put("analytics", analytics).put("ads", ads))
         campaign()?.let { ctx.put("campaign", it) }
@@ -739,6 +762,17 @@ internal class Core(
      * `force` bu fasiləni nəzərə almır (arxa fona keçid, əl ilə flush), serverin `Retry-After` tələbini isə almır.
      */
     fun flush(force: Boolean = false) {
+        sendQueue(force)
+        // Qəbul cavabının `rev`-i konfiqdən yenidirsə konfiq bu göndərişdən dərhal sonra, `ttl_s`-i gözləmədən yenilənir
+        // (PROTOCOL.md 8.3) — dəqiqədə bir dəfədən çox yox (server konfiqdən böyük `rev` qaytarmaqda davam etsə də döngə olmur).
+        if (revStale) {
+            revStale = false
+            revRefreshAt = env.now()
+            refreshConfig(force = true)
+        }
+    }
+
+    private fun sendQueue(force: Boolean) {
         if (!started) return
         consentUnsaved?.let {
             saveConsent(it)
@@ -856,7 +890,7 @@ internal class Core(
             nextAttemptAt = 0
             holdUntil = 0
             queue.remove(built.sent)
-            if (result.ok) installResponse(result.body)
+            if (result.ok) accepted(result.body)
             if (stuck != null) {
                 // Təcrid olunmuş toplunun növbəti sətri; hamısı bitibsə adi göndərişə qayıdılır.
                 stuck = if (stuck.solo > 1) Stuck("", 0, now, stuck.solo - 1) else null
@@ -1036,9 +1070,12 @@ internal class Core(
 
     // ---- Reklam ID-si (GAID) -------------------------------------------------------------------
 
-    /** GAID yalnız tətbiq söndürməyibsə və həm analitika, həm reklam razılığı qüvvədədirsə oxunur və göndərilir. */
+    /**
+     * GAID yalnız tətbiq söndürməyibsə, uzaq açar (`auto.ads_id`, PROTOCOL.md 8.2) qapatmayıbsa və həm analitika, həm reklam
+     * razılığı qüvvədədirsə oxunur və göndərilir.
+     */
     private fun adIdAllowed(): Boolean =
-        collectAdId && started && analytics && ads && !undecided && !dormant() && !gate.analyticsDenied && !gate.adsDenied
+        collectAdId && config.auto("ads_id") && started && analytics && ads && !undecided && !dormant() && !gate.analyticsDenied && !gate.adsDenied
 
     private fun dropAdId() {
         adId = null
@@ -1134,7 +1171,10 @@ internal class Core(
      * ([K_REFERRER_READ]: əvvəlki prosesdə oxunub, nəticə yalnız o prosesin yaddaşında idi) və ya mənbə yoxdur
      * (kitabxana tətbiqdə yoxdur).
      */
-    private fun referrerSettled(): Boolean = referrerDone || store.get(K_REFERRER_READ) != null || env.referrerLookup() == null
+    private fun referrerSettled(): Boolean = !referrerOn() || referrerDone || store.get(K_REFERRER_READ) != null || env.referrerLookup() == null
+
+    /** Uzaq açar `auto.install_referrer` (PROTOCOL.md 8.2): `false` isə referrer oxunmur, AppInstall və kampaniya onsuz gedir. */
+    private fun referrerOn(): Boolean = config.auto("install_referrer")
 
     /**
      * Referrer-i nüvənin axınından kənarda oxuyur ([Env.offload]); AppInstall ən çox [REFERRER_WAIT_MS] gözləyir.
@@ -1142,7 +1182,7 @@ internal class Core(
      */
     private fun readReferrer() {
         if (referrerPending) return
-        val lookup = env.referrerLookup()
+        val lookup = if (referrerOn()) env.referrerLookup() else null
         if (lookup == null) {
             referrerDone = true
             continueInstall()
@@ -1197,6 +1237,7 @@ internal class Core(
      * qoyardı. AppInstall-ın `referrer` xüsusiyyəti yenə olduğu kimi gedir.
      */
     private fun referrerFirstTouch() {
+        if (!referrerOn()) return
         val raw = referrerInfo?.referrer?.takeIf { it.isNotEmpty() } ?: return
         if (organicReferrer(raw)) return
         firstTouch(referrerCampaign(raw))
@@ -1229,6 +1270,7 @@ internal class Core(
      * xüsusiyyətləridir: [track] onları istifadəçi xüsusiyyətlərinin təmizləyicisindən keçirmir.
      */
     private fun installProps(): Map<String, String>? {
+        if (!referrerOn()) return null
         val info = referrerInfo ?: return null
         val raw = info.referrer?.takeIf { it.isNotEmpty() } ?: return null
         val props = LinkedHashMap<String, String>()
@@ -1309,6 +1351,30 @@ internal class Core(
         store.put(K_CAMPAIGN_AT, env.now().toString())
     }
 
+    /** Qəbul cavabının gövdəsi (PROTOCOL.md 5.6): `install` obyekti (10.5) və konfiqin `rev`-i (8.3). */
+    private fun accepted(body: String?) {
+        if (body.isNullOrEmpty() || body.length > MAX_RESPONSE_CHARS) return
+        // Throwable: iç-içə bombası (`[[[[…`) StackOverflowError verə bilər; göndəriş dövrü öz qeydlərini bitirməlidir.
+        val json = try {
+            JSONObject(body)
+        } catch (t: Throwable) {
+            return
+        }
+        installResponse(json)
+        revision(json)
+    }
+
+    /**
+     * Cavabdakı `rev` əldəki konfiqdən böyükdürsə göndərişdən sonra konfiq yenilənməsi işarələnir ([flush]); son `rev`
+     * yeniləməsindən [REV_REFRESH_MIN_MS] keçməyibsə yox. Konfiq heç alınmayıbsa adi yol (`ttl_s`) qalır.
+     */
+    private fun revision(json: JSONObject) {
+        val rev = (json.opt("rev") as? Number)?.toLong() ?: return
+        if (!haveConfig || rev <= config.rev) return
+        if (env.now() - revRefreshAt in 0 until REV_REFRESH_MIN_MS) return
+        revStale = true
+    }
+
     /**
      * Qəbul olunmuş toplunun cavabı (PROTOCOL.md 5.6, 10.5; iOS ilə eyni qayda): server AppInstall-ı izləmə linkinin klikinə
      * bağlayıbsa cavabda `install` obyekti var. `method`-u (boş olmayan mətn, 32 simvola qədər) olmayan obyekt bütövlükdə
@@ -1317,14 +1383,8 @@ internal class Core(
      * [K_DEEP_LINK] açarında gözləyir; yararsız `deep_link` yalnız keçidi ləğv edir, `method` və `campaign` yenə saxlanır.
      * Bu iki açar razılıqdan asılı identifikator deyil: birbaşa diskə yazılır, `reset` və razılıq silmələri onlara toxunmur.
      */
-    private fun installResponse(body: String?) {
-        if (body.isNullOrEmpty() || body.length > MAX_RESPONSE_CHARS || body.indexOf("\"install\"") < 0) return
-        // Throwable: iç-içə bombası (`[[[[…`) StackOverflowError verə bilər; göndəriş dövrü öz qeydlərini bitirməlidir.
-        val install = try {
-            JSONObject(body).optJSONObject("install")
-        } catch (t: Throwable) {
-            null
-        } ?: return
+    private fun installResponse(json: JSONObject) {
+        val install = json.optJSONObject("install") ?: return
         val method = (install.opt("method") as? String)?.takeIf { METHODS.contains(it) }
         if (method == null) {
             log("install response without a known method, ignored")
@@ -1334,6 +1394,8 @@ internal class Core(
         disk.put(K_INSTALL_METHOD, method)
         log("install attributed by the server ($method)")
         firstTouch(responseCampaign(install.optJSONObject("campaign"), install.opt("click_id") as? String))
+        // Uzaq açar `auto.deferred_link` (PROTOCOL.md 8.2): `false` isə `deep_link` nəzərə alınmır (saxlanmır, dinləyici çağırılmır).
+        if (!config.auto("deferred_link")) return
         val raw = install.opt("deep_link") as? String
         if (raw.isNullOrEmpty()) return
         if (raw.length > Util.MAX_URL_LENGTH) {
@@ -1361,6 +1423,7 @@ internal class Core(
      */
     private fun deliverDeepLink() {
         val listener = deepLinkListener ?: return
+        if (!config.auto("deferred_link")) return
         val saved = disk.get(K_DEEP_LINK) ?: return
         disk.remove(K_DEEP_LINK)
         val link = try {
@@ -1430,7 +1493,8 @@ internal class Core(
             }
         }
         val result = try {
-            transport.get("$endpoint/v1/$key/config", if (haveConfig) disk.get(K_CONFIG_ETAG) else null)
+            // Sorğu SDK-nın platformasını və versiyasını daşıyır (PROTOCOL.md 8.3); server bu gün onları nəzərə almır.
+            transport.get("$endpoint/v1/$key/config?sdk=android&v=$SDK_VERSION", if (haveConfig) disk.get(K_CONFIG_ETAG) else null)
         } catch (e: Exception) {
             HttpResult(-1)
         }
@@ -1478,7 +1542,13 @@ internal class Core(
     companion object {
         const val ORIGIN_CODE = "code"
         const val ORIGIN_AUTO = "auto"
+
+        /** Uzaq qaydanın (`emit`, PROTOCOL.md 8.1) yaratdığı event. */
+        const val ORIGIN_RULE = "rule"
         const val MAX_EVENT_BYTES = 32_000
+
+        /** Toplu cavabının `rev`-i ilə tətiklənən konfiq yeniləmələri arasındakı ən qısa fasilə (PROTOCOL.md 8.3). */
+        const val REV_REFRESH_MIN_MS = 60_000L
         const val MAX_BODY_BYTES = 450_000
 
         /** Serverin `ctx` həddi 8 KB-dır. */

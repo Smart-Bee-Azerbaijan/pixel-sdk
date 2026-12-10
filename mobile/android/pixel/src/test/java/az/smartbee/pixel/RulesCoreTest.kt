@@ -1,0 +1,414 @@
+package az.smartbee.pixel
+
+import com.networknt.schema.InputFormat
+import com.networknt.schema.JsonSchemaFactory
+import com.networknt.schema.SpecVersion
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.File
+
+/**
+ * Qaydaların nüvəyə bağlanması (PROTOCOL.md 8.1), məlumat mənbəyi açarları (8.2) və `rev` ilə tez konfiq yeniləməsi (8.3).
+ * Qaydaların öz semantikası RulesVectorsTest-dədir; burada növbəyə düşən eventlərin forması yoxlanır.
+ */
+class RulesCoreTest {
+    private val schema = JsonSchemaFactory.getInstance(SpecVersion.VersionFlag.V202012)
+        .getSchema(File(System.getProperty("spec.dir") ?: error("spec.dir is not set"), "schema/batch.v1.schema.json").readText())
+
+    private val granted = opts(consent = SmartBeeConsent(analytics = true, ads = true), debug = true)
+
+    private fun assertValid(batch: JSONObject) {
+        val errors = schema.validate(batch.toString(), InputFormat.JSON)
+        assertTrue("schema errors: $errors", errors.isEmpty())
+    }
+
+    /** Keşlənmiş konfiqi `rules` (və başqa sahələrlə) olan rig. */
+    private fun rigWith(config: String, options: SmartBeeOptions = opts(debug = true)): Rig {
+        val rig = Rig(options)
+        rig.store.put(Core.K_CONFIG, config)
+        return rig
+    }
+
+    /** Tətbiqin kodundan və qaydalardan gələn eventlər (avtomatik olanlar çıxmaqla). */
+    private fun appEvents(rig: Rig): List<JSONObject> = rig.transport.events.filter { it.optString("origin") != Core.ORIGIN_AUTO }
+
+    private fun named(rig: Rig, name: String): JSONObject = rig.transport.events.first { it.optString("name") == name }
+
+    // ---- Qaydalar (8.1) -------------------------------------------------------------------------
+
+    @Test
+    fun renameRuleChangesTheQueuedName() {
+        val rig = rigWith("""{"enabled":true,"rules":[{"id":"r","type":"rename","when":{"event":"Purchase"},"to":"Order"}]}""")
+        val core = rig.core()
+        core.track("Purchase", mapOf("value" to 150), null)
+        core.track("Lead", null, null)
+        core.flush(force = true)
+        assertEquals(listOf("Order", "Lead"), appEvents(rig).map { it.getString("name") })
+        val order = named(rig, "Order")
+        assertEquals(150L, order.getJSONObject("props").getLong("value"))
+        assertFalse("mənbə eventin origin-i dəyişmir", order.has("origin"))
+        assertFalse(order.has("rule_id"))
+        rig.transport.posts.forEach { assertValid(it) }
+    }
+
+    @Test
+    fun emitQueuesASecondEventWithOriginRuleAndRuleId() {
+        val rig = rigWith(
+            """{"enabled":true,"rules":[{"id":"big","type":"emit","when":{"event":"Purchase","prop":{"value":{"gte":100}}},
+               "name":"BigPurchase","copy_props":true,"props":{"tier":"high"}}]}""",
+        )
+        val core = rig.core()
+        core.screen("Checkout", null)
+        core.identify("user-7", null)
+        core.track("Purchase", mapOf("value" to 150, "currency" to "AZN"), "order:A-1")
+        core.track("Purchase", mapOf("value" to 5), null)
+        core.flush(force = true)
+
+        val events = appEvents(rig).filter { it.getString("type") == "track" }
+        assertEquals(listOf("ScreenView", "Purchase", "BigPurchase", "Purchase"), events.map { it.getString("name") })
+        val source = events[1]
+        val emitted = events[2]
+        // Yalnız mənbə event tətbiqin eventId-sini daşıyır; yaradılanın öz, yeni id-si var.
+        assertEquals("order:A-1", source.getString("id"))
+        assertNotEquals("order:A-1", emitted.getString("id"))
+        assertFalse(source.has("origin"))
+        assertEquals(Core.ORIGIN_RULE, emitted.getString("origin"))
+        assertEquals("big", emitted.getString("rule_id"))
+        assertFalse(source.has("rule_id"))
+        // Eyni ts, sessiya, istifadəçi və ekran; növbəti seq.
+        assertEquals(source.getString("ts"), emitted.getString("ts"))
+        assertEquals(source.getString("session_id"), emitted.getString("session_id"))
+        assertEquals(source.getString("user_id"), emitted.getString("user_id"))
+        assertEquals("Checkout", emitted.getJSONObject("screen").getString("name"))
+        assertEquals(source.getLong("seq") + 1, emitted.getLong("seq"))
+        // Köçürülmüş xüsusiyyətlər və sabit.
+        val props = emitted.getJSONObject("props")
+        assertEquals(150L, props.getLong("value"))
+        assertEquals("AZN", props.getString("currency"))
+        assertEquals("high", props.getString("tier"))
+        assertEquals(setOf("value", "currency"), source.getJSONObject("props").keySet())
+        rig.transport.posts.forEach { assertValid(it) }
+    }
+
+    @Test
+    fun dropRuleQueuesNothing() {
+        val rig = rigWith("""{"enabled":true,"rules":[{"id":"d","type":"drop","when":{"event":"Debug"}}]}""")
+        val core = rig.core()
+        core.flush(force = true)
+        val seq = rig.store.get(Core.K_SEQ)
+        core.track("Debug", mapOf("x" to 1), null)
+        assertEquals(0, rig.queue.size())
+        assertEquals("atılan event seq almır", seq, rig.store.get(Core.K_SEQ))
+        core.track("Lead", null, null)
+        core.flush(force = true)
+        assertEquals(listOf("Lead"), appEvents(rig).map { it.getString("name") })
+    }
+
+    @Test
+    fun blockedEventsApplyToTheFinalName() {
+        // Son ad bloklanır: Purchase → Order, Order bloklu → heç nə getmir.
+        val blockedTarget = rigWith("""{"enabled":true,"blocked_events":["Order"],"rules":[{"id":"r","type":"rename","when":{"event":"Purchase"},"to":"Order"}]}""")
+        val a = blockedTarget.core()
+        a.track("Purchase", null, null)
+        a.flush(force = true)
+        assertEquals(emptyList<String>(), appEvents(blockedTarget).map { it.getString("name") })
+
+        // Köhnə ad bloklu, amma qayda adı dəyişir: Order gedir (PROTOCOL.md 8.1 — blocked_events son ada baxır).
+        val blockedSource = rigWith("""{"enabled":true,"blocked_events":["Purchase"],"rules":[{"id":"r","type":"rename","when":{"event":"Purchase"},"to":"Order"}]}""")
+        val b = blockedSource.core()
+        b.track("Purchase", null, null)
+        b.flush(force = true)
+        assertEquals(listOf("Order"), appEvents(blockedSource).map { it.getString("name") })
+
+        // Yaradılan event də öz adı ilə bloklanır; mənbə gedir.
+        val blockedEmit = rigWith("""{"enabled":true,"blocked_events":["Copy"],"rules":[{"id":"e","type":"emit","name":"Copy"}]}""")
+        val c = blockedEmit.core()
+        c.track("Lead", null, null)
+        c.flush(force = true)
+        assertEquals(listOf("Lead"), appEvents(blockedEmit).map { it.getString("name") })
+    }
+
+    @Test
+    fun setRuleCannotBypassTheCleaningOfPersonalData() {
+        val rig = rigWith(
+            """{"enabled":true,"rules":[
+               {"id":"s","type":"set","props":{"email":"ali@example.com","tier":"gold","card":"4111111111111111"}},
+               {"id":"e","type":"emit","when":{"event":"Lead"},"name":"LeadCopy","copy_props":true}]}""",
+        )
+        val core = rig.core()
+        core.track("Lead", mapOf("phone" to "+994501234567", "plan" to "pro"), null)
+        core.flush(force = true)
+        val lead = named(rig, "Lead")
+        val copy = named(rig, "LeadCopy")
+        // Qaydanın yazdığı `email` / `card` və tətbiqin `phone` açarları 6.1 təmizliyi ilə eyni qayda ilə silinir.
+        assertEquals(setOf("tier", "plan"), lead.getJSONObject("props").keySet())
+        assertEquals(setOf("tier", "plan"), copy.getJSONObject("props").keySet())
+        for (body in rig.transport.bodies) {
+            assertFalse(body, body.contains("ali@example.com") || body.contains("4111111111111111") || body.contains("994501234567"))
+        }
+        rig.transport.posts.forEach { assertValid(it) }
+    }
+
+    @Test
+    fun systemPropertiesStayOnTheSourceEventOnly() {
+        // AppInstall-ın referrer sahələri sistem xüsusiyyətləridir: qaydaların gördüyü xüsusiyyətlərə daxil deyil, ona görə
+        // `copy_props` ilə yaradılan eventə düşmür.
+        val rig = rigWith(
+            """{"enabled":true,"rules":[{"id":"i","type":"emit","when":{"event":"AppInstall"},"name":"InstallCopy","copy_props":true}]}""",
+            granted,
+        )
+        rig.env.referrer = ReferrerLookup { ReferrerInfo("utm_source=newsletter&utm_medium=email", 1_765_000_000L, 1_765_000_100L) }
+        rig.core().flush(force = true)
+        val install = named(rig, "AppInstall")
+        assertEquals("play", install.getJSONObject("props").getString("referrer_source"))
+        val copy = named(rig, "InstallCopy")
+        assertEquals(Core.ORIGIN_RULE, copy.getString("origin"))
+        assertEquals("i", copy.getString("rule_id"))
+        assertFalse("sistem xüsusiyyətləri yalnız mənbədə", copy.has("props"))
+        assertEquals(install.getString("ts"), copy.getString("ts"))
+        rig.transport.posts.forEach { assertValid(it) }
+    }
+
+    @Test
+    fun rulesSeeAutomaticEventsByOrigin() {
+        val rig = rigWith("""{"enabled":true,"rules":[{"id":"a","type":"set","when":{"origin":"auto"},"props":{"automatic":true}}]}""")
+        val core = rig.core()
+        core.track("Lead", null, null)
+        core.flush(force = true)
+        assertTrue(named(rig, "SessionStart").getJSONObject("props").getBoolean("automatic"))
+        assertTrue(named(rig, "AppInstall").getJSONObject("props").getBoolean("automatic"))
+        assertFalse(named(rig, "Lead").has("props"))
+        rig.transport.posts.forEach { assertValid(it) }
+    }
+
+    @Test
+    fun identifyIsNotTouchedByRules() {
+        val rig = rigWith("""{"enabled":true,"rules":[{"id":"d","type":"drop"}]}""")
+        val core = rig.core()
+        core.identify("user-1", mapOf("plan" to "pro"))
+        core.track("Lead", null, null)
+        core.flush(force = true)
+        assertEquals(listOf("identify"), appEvents(rig).map { it.getString("type") })
+    }
+
+    @Test
+    fun invalidRulesInTheConfigAreSkippedAndTheRestApply() {
+        val rig = rigWith("""{"enabled":true,"rules":[{"id":"bad","type":"uppercase"},{"id":"x","type":"set","props":{"nested":{"a":1}}},{"id":"ok","type":"set","props":{"k":"v"}}]}""")
+        val core = rig.core()
+        assertEquals(listOf("ok"), core.config.rules.map { it.id })
+        core.track("Lead", null, null)
+        core.flush(force = true)
+        assertEquals("v", named(rig, "Lead").getJSONObject("props").getString("k"))
+    }
+
+    @Test
+    fun ruleWithMinSdkNewerThanThisSdkIsSkipped() {
+        val newer = SDK_VERSION.split('.').let { "${it[0]}.${it[1].toInt() + 1}.0" }
+        val rig = rigWith("""{"enabled":true,"rules":[{"id":"future","type":"drop","min_sdk":"$newer"},{"id":"now","type":"set","min_sdk":"$SDK_VERSION","props":{"k":1}}]}""")
+        assertEquals(listOf("now"), rig.core().config.rules.map { it.id })
+    }
+
+    // ---- Məlumat mənbəyi açarları (8.2) ---------------------------------------------------------
+
+    private class CountingReferrer(private val result: ReferrerInfo?) : ReferrerLookup {
+        var reads = 0
+        override fun read(): ReferrerInfo? {
+            reads++
+            return result
+        }
+    }
+
+    private class CountingAdId(private val result: AdInfo?) : AdIdLookup {
+        var reads = 0
+        override fun read(): AdInfo? {
+            reads++
+            return result
+        }
+    }
+
+    @Test
+    fun installReferrerSwitchOffSkipsTheReadAndTheInstallGoesWithoutReferrer() {
+        val off = rigWith("""{"enabled":true,"auto":{"install_referrer":false}}""", granted)
+        val offLookup = CountingReferrer(ReferrerInfo("sb_click=abcd1234efgh5678&utm_source=newsletter", 1_765_000_000L, 1_765_000_100L))
+        off.env.referrer = offLookup
+        off.core().flush(force = true)
+        assertEquals(0, offLookup.reads)
+        val install = named(off, "AppInstall")
+        assertFalse("referrer xüsusiyyətləri yoxdur", install.has("props"))
+        assertNull("referrer kampaniyası saxlanmır", off.store.get(Core.K_CAMPAIGN))
+        assertNull(off.store.get(Core.K_REFERRER_READ))
+        assertFalse(off.transport.posts.last().getJSONObject("ctx").has("campaign"))
+
+        // Açar verilməyibsə (və ya true) referrer bu günkü kimi oxunur.
+        for (config in listOf("""{"enabled":true}""", """{"enabled":true,"auto":{"install_referrer":true}}""")) {
+            val on = rigWith(config, granted)
+            val onLookup = CountingReferrer(ReferrerInfo("sb_click=abcd1234efgh5678&utm_source=newsletter", 1_765_000_000L, 1_765_000_100L))
+            on.env.referrer = onLookup
+            on.core().flush(force = true)
+            assertEquals(1, onLookup.reads)
+            assertEquals("play", named(on, "AppInstall").getJSONObject("props").getString("referrer_source"))
+            assertEquals("newsletter", JSONObject(on.store.get(Core.K_CAMPAIGN)!!).getString("utm_source"))
+        }
+    }
+
+    @Test
+    fun deferredLinkSwitchOffIgnoresTheDeepLinkButKeepsTheMethod() {
+        val body = """{"ok":true,"accepted":1,"install":{"click_id":"abcd1234efgh5678","method":"referrer","deep_link":"/promo/summer","campaign":{"utm_source":"fb"}}}"""
+        val off = rigWith("""{"enabled":true,"auto":{"deferred_link":false}}""", granted)
+        off.transport.postBody = { body }
+        val offCore = off.core()
+        val got = ArrayList<Pair<String, String>>()
+        offCore.setDeferredDeepLinkListener { url, method -> got.add(url to method) }
+        offCore.flush(force = true)
+        assertEquals(emptyList<Pair<String, String>>(), got)
+        assertNull("keçid saxlanmır", off.store.get(Core.K_DEEP_LINK))
+        assertEquals("üsul və kampaniya yenə işlənir", "referrer", off.store.get(Core.K_INSTALL_METHOD))
+        assertEquals("fb", JSONObject(off.store.get(Core.K_CAMPAIGN)!!).getString("utm_source"))
+        // Dinləyici sonradan qoyulsa da çağırılmır.
+        offCore.setDeferredDeepLinkListener { url, method -> got.add(url to method) }
+        assertEquals(emptyList<Pair<String, String>>(), got)
+
+        val on = rigWith("""{"enabled":true}""", granted)
+        on.transport.postBody = { body }
+        val onCore = on.core()
+        val delivered = ArrayList<Pair<String, String>>()
+        onCore.setDeferredDeepLinkListener { url, method -> delivered.add(url to method) }
+        onCore.flush(force = true)
+        assertEquals(listOf("/promo/summer" to "referrer"), delivered)
+    }
+
+    @Test
+    fun adsIdSwitchOffNeverReadsTheAdvertisingId() {
+        val gaid = "38400000-8cf0-11bd-b23e-10b96e40000d"
+        val off = rigWith("""{"enabled":true,"auto":{"ads_id":false}}""", granted)
+        val offLookup = CountingAdId(AdInfo(gaid, false))
+        off.env.adLookup = offLookup
+        val offCore = off.core()
+        offCore.refreshAdId()
+        offCore.onForeground()
+        offCore.track("Lead", null, null)
+        offCore.flush(force = true)
+        assertEquals(0, offLookup.reads)
+        for (body in off.transport.bodies) assertFalse(body, body.contains(gaid) || body.contains("gaid"))
+
+        val on = rigWith("""{"enabled":true,"auto":{"ads_id":true}}""", granted)
+        val onLookup = CountingAdId(AdInfo(gaid, false))
+        on.env.adLookup = onLookup
+        val onCore = on.core()
+        onCore.refreshAdId()
+        onCore.track("Lead", null, null)
+        onCore.flush(force = true)
+        assertTrue(onLookup.reads >= 1)
+        assertEquals(gaid, on.transport.posts.last().getJSONObject("ctx").getJSONObject("ids").getString("gaid"))
+    }
+
+    @Test
+    fun networkSwitchOffDropsNetworkFromTheContext() {
+        fun withNetwork(rig: Rig) {
+            val base = FakeEnv().deviceContext()
+            rig.env.context = { JSONObject(base.toString()).put("network", JSONObject().put("type", "wifi").put("metered", false)) }
+        }
+        val off = rigWith("""{"enabled":true,"auto":{"network":false}}""")
+        withNetwork(off)
+        off.core().flush(force = true)
+        assertFalse(off.transport.posts.last().getJSONObject("ctx").has("network"))
+        for (row in off.queue.rows) assertFalse(row.ctx.contains("network"))
+
+        val on = rigWith("""{"enabled":true}""")
+        withNetwork(on)
+        on.core().flush(force = true)
+        assertEquals("wifi", on.transport.posts.last().getJSONObject("ctx").getJSONObject("network").getString("type"))
+        on.transport.posts.forEach { assertValid(it) }
+    }
+
+    @Test
+    fun unknownSwitchesAreIgnored() {
+        val rig = rigWith("""{"enabled":true,"auto":{"ads_token":false,"conversion":false,"weekday":false}}""")
+        val core = rig.core()
+        core.track("Lead", null, null)
+        core.flush(force = true)
+        assertEquals(listOf("Lead"), appEvents(rig).map { it.getString("name") })
+    }
+
+    // ---- `rev` ilə tez yeniləmə (8.3) ----------------------------------------------------------
+
+    private fun revRig(cachedRev: Long, responseRev: Long, servedRev: Long): Rig {
+        val rig = rigWith("""{"enabled":true,"rev":$cachedRev}""")
+        rig.store.put(Core.K_CONFIG_AT, rig.env.time.toString())
+        rig.transport.postBody = { """{"ok":true,"accepted":1,"rejected":0,"duplicates":0,"rev":$responseRev}""" }
+        rig.transport.configBody = """{"v":1,"key":"$KEY","rev":$servedRev,"enabled":true}"""
+        return rig
+    }
+
+    @Test
+    fun newerRevInTheBatchResponseRefreshesTheConfigOnceAMinute() {
+        val rig = revRig(cachedRev = 3, responseRev = 5, servedRev = 5)
+        val core = rig.core()
+        assertEquals(3L, core.config.rev)
+        core.track("Lead", null, null)
+        core.flush(force = true)
+        assertEquals(1, rig.transport.configCalls)
+        assertEquals(5L, core.config.rev)
+        assertTrue(rig.transport.urls.last(), rig.transport.urls.last().endsWith("/v1/$KEY/config?sdk=android&v=$SDK_VERSION"))
+
+        // Server konfiqdən böyük rev qaytarmaqda davam edir: bir dəqiqə ərzində ikinci yeniləmə yoxdur (döngə olmur).
+        rig.transport.postBody = { """{"ok":true,"accepted":1,"rejected":0,"duplicates":0,"rev":7}""" }
+        rig.env.time += 10_000
+        core.track("Lead", null, null)
+        core.flush(force = true)
+        assertEquals(1, rig.transport.configCalls)
+
+        rig.env.time += Core.REV_REFRESH_MIN_MS
+        core.track("Lead", null, null)
+        core.flush(force = true)
+        assertEquals(2, rig.transport.configCalls)
+    }
+
+    @Test
+    fun equalOrOlderRevDoesNotRefresh() {
+        for (responseRev in listOf(3L, 2L, 0L)) {
+            val rig = revRig(cachedRev = 3, responseRev = responseRev, servedRev = 3)
+            val core = rig.core()
+            core.track("Lead", null, null)
+            core.flush(force = true)
+            assertEquals("rev $responseRev", 0, rig.transport.configCalls)
+        }
+        // `rev` olmayan və ya yararsız gövdə heç nə etmir.
+        val rig = revRig(cachedRev = 3, responseRev = 3, servedRev = 3)
+        rig.transport.postBody = { """{"ok":true,"accepted":1,"rev":"9"}""" }
+        val core = rig.core()
+        core.track("Lead", null, null)
+        core.flush(force = true)
+        assertEquals(0, rig.transport.configCalls)
+    }
+
+    @Test
+    fun revIsIgnoredWhenNoConfigHasBeenReceivedYet() {
+        // Konfiq heç alınmayıb (razılıq tətbiqdən bildirilib, gözləmə yoxdur): adi yol qalır, cavabın rev-i yeniləmə tətiklimir.
+        val rig = Rig(granted, fresh = true)
+        rig.transport.postBody = { """{"ok":true,"accepted":1,"rev":5}""" }
+        rig.transport.configBody = """{"v":1,"key":"$KEY","rev":5,"enabled":true}"""
+        val core = rig.core()
+        core.track("Lead", null, null)
+        core.flush(force = true)
+        assertEquals(1, rig.transport.posts.size)
+        assertEquals(0, rig.transport.configCalls)
+    }
+
+    @Test
+    fun newRulesArriveWithTheRevTriggeredRefresh() {
+        val rig = revRig(cachedRev = 1, responseRev = 2, servedRev = 2)
+        rig.transport.configBody = """{"v":1,"key":"$KEY","rev":2,"enabled":true,"rules":[{"id":"r","type":"rename","when":{"event":"Lead"},"to":"Prospect"}]}"""
+        val core = rig.core()
+        core.track("Lead", null, null)
+        core.flush(force = true)
+        core.track("Lead", null, null)
+        core.flush(force = true)
+        assertEquals(listOf("Lead", "Prospect"), appEvents(rig).map { it.getString("name") })
+    }
+}

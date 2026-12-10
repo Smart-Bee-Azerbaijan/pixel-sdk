@@ -649,19 +649,20 @@ On Android you can also remove the permission in your own manifest:
 ## Remote configuration
 
 The SDKs are deliberately thin: what is collected and how it is sent is controlled per key on the server, without shipping a new app build.
-Mobile SDKs fetch the configuration from `/v1/KEY/config`, cache it on disk and refresh it when the app comes to the foreground (at most once per `ttl_s`). The web tracker receives it inside the script on every page load.
+Mobile SDKs fetch the configuration from `/v1/KEY/config`, cache it on disk and refresh it when the app comes to the foreground (at most once per `ttl_s`); SDK 1.2+ also refreshes it within one send interval when a batch response reports a newer configuration version, so a change reaches active devices in about 30 seconds. The web tracker receives it inside the script on every page load.
 
 | Setting | Effect | Default |
 |---|---|---|
 | `enabled` | Kill switch: when `false` the SDK sends nothing and clears its queue. | `true` |
 | `sample` | Share of users that are tracked (0 to 1). A user is either fully in or fully out. | `1` |
 | `blocked_events` | Event names dropped on the device. | empty |
-| `auto` | Switches for each group of automatic events. | all on |
+| `auto` | Switches for each group of automatic events; SDK 1.2+: also for the data sources of the mobile SDK (`install_referrer`, `ads_token`, `deferred_link`, `conversion`, `ads_id`, `network`), each of which can be turned off remotely. | all on |
 | `consent_default` | Starting consent when neither the app nor the user has stated one. | both on |
 | `session_timeout_s` | Session inactivity timeout. | `1800` |
 | `strip_params` | Extra URL parameters to remove. | empty |
 | `flush` | Send interval, batch size and queue size. | 30 s · 50 · 1000 |
 | `ttl_s` | How often mobile SDKs refresh the configuration. | `3600` |
+| `rules` | Event rules (SDK 1.2+): drop or rename an event, write or remove parameters, derive an extra event, sample one event — applied on the device before sending. A parameter written by a rule is cleaned like one written by the app. Format: [PROTOCOL.md 8.1](spec/PROTOCOL.md#81-event-rules-sdk-12). | empty |
 
 The mobile SDKs clamp these values to safe bounds (for example `ttl_s` between 60 seconds and 7 days), so a faulty configuration cannot stall an app.
 

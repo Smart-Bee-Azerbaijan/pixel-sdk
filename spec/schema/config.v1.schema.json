@@ -31,7 +31,7 @@
         "max_queue": { "type": "integer", "minimum": 1 }
       }
     },
-    "rules": { "type": "array", "items": { "type": "object", "required": ["id"] } },
+    "rules": { "type": "array", "maxItems": 200, "items": { "$ref": "#/$defs/rule" } },
     "skan": {
       "type": "object",
       "properties": {
@@ -62,6 +62,65 @@
   },
   "$defs": {
     "eventName": { "type": "string", "pattern": "^[A-Za-z][A-Za-z0-9_]{0,63}$" },
-    "eventList": { "type": "array", "maxItems": 64, "items": { "$ref": "#/$defs/eventName" } }
+    "eventList": { "type": "array", "maxItems": 64, "items": { "$ref": "#/$defs/eventName" } },
+    "propKey": { "type": "string", "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}$" },
+    "ruleId": { "oneOf": [{ "type": "string", "pattern": "^[A-Za-z0-9_.:-]{1,64}$" }, { "type": "integer" }] },
+    "scalar": { "oneOf": [{ "type": "string" }, { "type": "number" }, { "type": "boolean" }] },
+    "constant": { "oneOf": [{ "type": "string", "maxLength": 256 }, { "type": "number" }, { "type": "boolean" }] },
+    "constants": {
+      "type": "object",
+      "maxProperties": 20,
+      "propertyNames": { "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}$" },
+      "additionalProperties": { "$ref": "#/$defs/constant" }
+    },
+    "operator": {
+      "type": "object",
+      "minProperties": 1,
+      "maxProperties": 1,
+      "additionalProperties": false,
+      "properties": {
+        "eq": { "$ref": "#/$defs/scalar" },
+        "in": { "type": "array", "minItems": 1, "maxItems": 50, "items": { "$ref": "#/$defs/scalar" } },
+        "exists": { "type": "boolean" },
+        "gt": { "type": "number" },
+        "gte": { "type": "number" },
+        "lt": { "type": "number" },
+        "lte": { "type": "number" },
+        "prefix": { "type": "string" }
+      }
+    },
+    "when": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "event": { "oneOf": [{ "$ref": "#/$defs/eventName" }, { "type": "array", "minItems": 1, "maxItems": 50, "items": { "$ref": "#/$defs/eventName" } }] },
+        "platform": { "oneOf": [{ "enum": ["android", "ios", "web"] }, { "type": "array", "minItems": 1, "items": { "enum": ["android", "ios", "web"] } }] },
+        "origin": { "enum": ["code", "auto"] },
+        "prop": {
+          "type": "object",
+          "minProperties": 1,
+          "maxProperties": 10,
+          "propertyNames": { "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}$" },
+          "additionalProperties": { "$ref": "#/$defs/operator" }
+        }
+      }
+    },
+    "rule": {
+      "type": "object",
+      "required": ["id", "type"],
+      "properties": {
+        "id": { "$ref": "#/$defs/ruleId" },
+        "type": { "enum": ["drop", "rename", "set", "unset", "move", "sample", "emit"] },
+        "when": { "$ref": "#/$defs/when" },
+        "min_sdk": { "type": "string", "pattern": "^\\d+\\.\\d+\\.\\d+$" },
+        "to": { "type": "string" },
+        "props": { "oneOf": [{ "$ref": "#/$defs/constants" }, { "type": "array", "minItems": 1, "maxItems": 20, "items": { "$ref": "#/$defs/propKey" } }] },
+        "keep": { "type": "boolean" },
+        "from": { "$ref": "#/$defs/propKey" },
+        "rate": { "type": "number", "minimum": 0, "maximum": 1 },
+        "name": { "$ref": "#/$defs/eventName" },
+        "copy_props": { "type": "boolean" }
+      }
+    }
   }
 }

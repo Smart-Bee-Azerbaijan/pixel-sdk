@@ -1,0 +1,1374 @@
+{
+  "description": "Event rules of PROTOCOL.md 8.1: rules → the events the SDK queues for one event (before blocked_events, sampling and the cleaning of 6.1). sdk: the SDK version used for min_sdk (default 1.2.0); platform: default ios; anon_id: default \"anon\"; event.origin: default code. expected: in queue order — the event itself (unless dropped) then the emitted ones; props absent = no props; origin absent = code; rule_id only on emitted events. Reference: spec/rules.mjs; test: spec/test/rules.test.js.",
+  "cases": [
+    {
+      "name": "no rules: the event is unchanged",
+      "rules": [],
+      "event": {
+        "name": "Purchase",
+        "props": {
+          "value": 150,
+          "currency": "AZN",
+          "sku": "A-1"
+        },
+        "origin": "code"
+      },
+      "expected": [
+        {
+          "name": "Purchase",
+          "props": {
+            "value": 150,
+            "currency": "AZN",
+            "sku": "A-1"
+          }
+        }
+      ]
+    },
+    {
+      "name": "drop by event name",
+      "rules": [
+        {
+          "id": "d",
+          "type": "drop",
+          "when": {
+            "event": "Purchase"
+          }
+        }
+      ],
+      "event": {
+        "name": "Purchase",
+        "props": {
+          "value": 150,
+          "currency": "AZN",
+          "sku": "A-1"
+        },
+        "origin": "code"
+      },
+      "expected": []
+    },
+    {
+      "name": "drop does not touch another event",
+      "rules": [
+        {
+          "id": "d",
+          "type": "drop",
+          "when": {
+            "event": "Purchase"
+          }
+        }
+      ],
+      "event": {
+        "name": "Lead",
+        "props": {
+          "a": 1
+        }
+      },
+      "expected": [
+        {
+          "name": "Lead",
+          "props": {
+            "a": 1
+          }
+        }
+      ]
+    },
+    {
+      "name": "rule without when matches every event; event list",
+      "rules": [
+        {
+          "id": "tag",
+          "type": "set",
+          "props": {
+            "app": "shop"
+          }
+        },
+        {
+          "id": "r",
+          "type": "rename",
+          "when": {
+            "event": [
+              "Lead",
+              "SignUp"
+            ]
+          },
+          "to": "Registration"
+        }
+      ],
+      "event": {
+        "name": "SignUp"
+      },
+      "expected": [
+        {
+          "name": "Registration",
+          "props": {
+            "app": "shop"
+          }
+        }
+      ]
+    },
+    {
+      "name": "rename: later rules see the new name",
+      "rules": [
+        {
+          "id": "r",
+          "type": "rename",
+          "when": {
+            "event": "Purchase"
+          },
+          "to": "Order"
+        },
+        {
+          "id": "s",
+          "type": "set",
+          "when": {
+            "event": "Order"
+          },
+          "props": {
+            "renamed": true
+          }
+        },
+        {
+          "id": "old",
+          "type": "set",
+          "when": {
+            "event": "Purchase"
+          },
+          "props": {
+            "stale": true
+          }
+        }
+      ],
+      "event": {
+        "name": "Purchase",
+        "props": {
+          "value": 150,
+          "currency": "AZN",
+          "sku": "A-1"
+        },
+        "origin": "code"
+      },
+      "expected": [
+        {
+          "name": "Order",
+          "props": {
+            "value": 150,
+            "currency": "AZN",
+            "sku": "A-1",
+            "renamed": true
+          }
+        }
+      ]
+    },
+    {
+      "name": "set overwrites unless keep",
+      "rules": [
+        {
+          "id": "a",
+          "type": "set",
+          "props": {
+            "currency": "USD",
+            "tier": "gold"
+          }
+        },
+        {
+          "id": "b",
+          "type": "set",
+          "keep": true,
+          "props": {
+            "tier": "silver",
+            "note": "kept-missing"
+          }
+        }
+      ],
+      "event": {
+        "name": "Purchase",
+        "props": {
+          "value": 150,
+          "currency": "AZN",
+          "sku": "A-1"
+        },
+        "origin": "code"
+      },
+      "expected": [
+        {
+          "name": "Purchase",
+          "props": {
+            "value": 150,
+            "currency": "USD",
+            "sku": "A-1",
+            "tier": "gold",
+            "note": "kept-missing"
+          }
+        }
+      ]
+    },
+    {
+      "name": "set on an event without props creates them",
+      "rules": [
+        {
+          "id": "a",
+          "type": "set",
+          "props": {
+            "n": 1.5,
+            "ok": false
+          }
+        }
+      ],
+      "event": {
+        "name": "Lead"
+      },
+      "expected": [
+        {
+          "name": "Lead",
+          "props": {
+            "n": 1.5,
+            "ok": false
+          }
+        }
+      ]
+    },
+    {
+      "name": "unset removes listed keys only",
+      "rules": [
+        {
+          "id": "u",
+          "type": "unset",
+          "props": [
+            "sku",
+            "missing"
+          ]
+        }
+      ],
+      "event": {
+        "name": "Purchase",
+        "props": {
+          "value": 150,
+          "currency": "AZN",
+          "sku": "A-1"
+        },
+        "origin": "code"
+      },
+      "expected": [
+        {
+          "name": "Purchase",
+          "props": {
+            "value": 150,
+            "currency": "AZN"
+          }
+        }
+      ]
+    },
+    {
+      "name": "unset of every key leaves no props",
+      "rules": [
+        {
+          "id": "u",
+          "type": "unset",
+          "props": [
+            "value",
+            "currency",
+            "sku"
+          ]
+        }
+      ],
+      "event": {
+        "name": "Purchase",
+        "props": {
+          "value": 150,
+          "currency": "AZN",
+          "sku": "A-1"
+        },
+        "origin": "code"
+      },
+      "expected": [
+        {
+          "name": "Purchase"
+        }
+      ]
+    },
+    {
+      "name": "move overwrites the target; missing source is a no-op",
+      "rules": [
+        {
+          "id": "m1",
+          "type": "move",
+          "from": "sku",
+          "to": "currency"
+        },
+        {
+          "id": "m2",
+          "type": "move",
+          "from": "absent",
+          "to": "x"
+        }
+      ],
+      "event": {
+        "name": "Purchase",
+        "props": {
+          "value": 150,
+          "currency": "AZN",
+          "sku": "A-1"
+        },
+        "origin": "code"
+      },
+      "expected": [
+        {
+          "name": "Purchase",
+          "props": {
+            "value": 150,
+            "currency": "A-1"
+          }
+        }
+      ]
+    },
+    {
+      "name": "emit with copied props and constants, after the source event",
+      "rules": [
+        {
+          "id": "big",
+          "type": "emit",
+          "when": {
+            "event": "Purchase",
+            "prop": {
+              "value": {
+                "gte": 100
+              }
+            }
+          },
+          "name": "BigPurchase",
+          "copy_props": true,
+          "props": {
+            "tier": "high"
+          }
+        }
+      ],
+      "event": {
+        "name": "Purchase",
+        "props": {
+          "value": 150,
+          "currency": "AZN",
+          "sku": "A-1"
+        },
+        "origin": "code"
+      },
+      "expected": [
+        {
+          "name": "Purchase",
+          "props": {
+            "value": 150,
+            "currency": "AZN",
+            "sku": "A-1"
+          }
+        },
+        {
+          "name": "BigPurchase",
+          "props": {
+            "value": 150,
+            "currency": "AZN",
+            "sku": "A-1",
+            "tier": "high"
+          },
+          "origin": "rule",
+          "rule_id": "big"
+        }
+      ]
+    },
+    {
+      "name": "emit without copy and without constants has no props; integer id becomes text",
+      "rules": [
+        {
+          "id": 7,
+          "type": "emit",
+          "when": {
+            "event": "Purchase"
+          },
+          "name": "Conversion"
+        }
+      ],
+      "event": {
+        "name": "Purchase",
+        "props": {
+          "value": 150,
+          "currency": "AZN",
+          "sku": "A-1"
+        },
+        "origin": "code"
+      },
+      "expected": [
+        {
+          "name": "Purchase",
+          "props": {
+            "value": 150,
+            "currency": "AZN",
+            "sku": "A-1"
+          }
+        },
+        {
+          "name": "Conversion",
+          "origin": "rule",
+          "rule_id": "7"
+        }
+      ]
+    },
+    {
+      "name": "emitted events are not processed by rules (no cascade)",
+      "rules": [
+        {
+          "id": "e",
+          "type": "emit",
+          "when": {
+            "event": "Purchase"
+          },
+          "name": "Lead"
+        },
+        {
+          "id": "d",
+          "type": "drop",
+          "when": {
+            "event": "Lead"
+          }
+        }
+      ],
+      "event": {
+        "name": "Purchase",
+        "props": {
+          "value": 150,
+          "currency": "AZN",
+          "sku": "A-1"
+        },
+        "origin": "code"
+      },
+      "expected": [
+        {
+          "name": "Purchase",
+          "props": {
+            "value": 150,
+            "currency": "AZN",
+            "sku": "A-1"
+          }
+        },
+        {
+          "name": "Lead",
+          "origin": "rule",
+          "rule_id": "e"
+        }
+      ]
+    },
+    {
+      "name": "drop ends processing: earlier emits stay, later rules do not run",
+      "rules": [
+        {
+          "id": "e1",
+          "type": "emit",
+          "name": "A"
+        },
+        {
+          "id": "d",
+          "type": "drop"
+        },
+        {
+          "id": "e2",
+          "type": "emit",
+          "name": "B"
+        },
+        {
+          "id": "s",
+          "type": "set",
+          "props": {
+            "x": 1
+          }
+        }
+      ],
+      "event": {
+        "name": "Lead"
+      },
+      "expected": [
+        {
+          "name": "A",
+          "origin": "rule",
+          "rule_id": "e1"
+        }
+      ]
+    },
+    {
+      "name": "at most 10 emitted events per matched event",
+      "rules": [
+        {
+          "id": "e0",
+          "type": "emit",
+          "name": "E0"
+        },
+        {
+          "id": "e1",
+          "type": "emit",
+          "name": "E1"
+        },
+        {
+          "id": "e2",
+          "type": "emit",
+          "name": "E2"
+        },
+        {
+          "id": "e3",
+          "type": "emit",
+          "name": "E3"
+        },
+        {
+          "id": "e4",
+          "type": "emit",
+          "name": "E4"
+        },
+        {
+          "id": "e5",
+          "type": "emit",
+          "name": "E5"
+        },
+        {
+          "id": "e6",
+          "type": "emit",
+          "name": "E6"
+        },
+        {
+          "id": "e7",
+          "type": "emit",
+          "name": "E7"
+        },
+        {
+          "id": "e8",
+          "type": "emit",
+          "name": "E8"
+        },
+        {
+          "id": "e9",
+          "type": "emit",
+          "name": "E9"
+        },
+        {
+          "id": "e10",
+          "type": "emit",
+          "name": "E10"
+        },
+        {
+          "id": "e11",
+          "type": "emit",
+          "name": "E11"
+        }
+      ],
+      "event": {
+        "name": "Lead"
+      },
+      "expected": [
+        {
+          "name": "Lead"
+        },
+        {
+          "name": "E0",
+          "origin": "rule",
+          "rule_id": "e0"
+        },
+        {
+          "name": "E1",
+          "origin": "rule",
+          "rule_id": "e1"
+        },
+        {
+          "name": "E2",
+          "origin": "rule",
+          "rule_id": "e2"
+        },
+        {
+          "name": "E3",
+          "origin": "rule",
+          "rule_id": "e3"
+        },
+        {
+          "name": "E4",
+          "origin": "rule",
+          "rule_id": "e4"
+        },
+        {
+          "name": "E5",
+          "origin": "rule",
+          "rule_id": "e5"
+        },
+        {
+          "name": "E6",
+          "origin": "rule",
+          "rule_id": "e6"
+        },
+        {
+          "name": "E7",
+          "origin": "rule",
+          "rule_id": "e7"
+        },
+        {
+          "name": "E8",
+          "origin": "rule",
+          "rule_id": "e8"
+        },
+        {
+          "name": "E9",
+          "origin": "rule",
+          "rule_id": "e9"
+        }
+      ]
+    },
+    {
+      "name": "when.prop: eq compares numbers numerically and strings exactly",
+      "rules": [
+        {
+          "id": "n",
+          "type": "set",
+          "when": {
+            "prop": {
+              "value": {
+                "eq": 150
+              }
+            }
+          },
+          "props": {
+            "num": true
+          }
+        },
+        {
+          "id": "s",
+          "type": "set",
+          "when": {
+            "prop": {
+              "currency": {
+                "eq": "azn"
+              }
+            }
+          },
+          "props": {
+            "wrong_case": true
+          }
+        },
+        {
+          "id": "t",
+          "type": "set",
+          "when": {
+            "prop": {
+              "value": {
+                "eq": "150"
+              }
+            }
+          },
+          "props": {
+            "string_vs_number": true
+          }
+        }
+      ],
+      "event": {
+        "name": "Purchase",
+        "props": {
+          "value": 150,
+          "currency": "AZN",
+          "sku": "A-1"
+        },
+        "origin": "code"
+      },
+      "expected": [
+        {
+          "name": "Purchase",
+          "props": {
+            "value": 150,
+            "currency": "AZN",
+            "sku": "A-1",
+            "num": true
+          }
+        }
+      ]
+    },
+    {
+      "name": "when.prop: in, exists, comparisons, prefix",
+      "rules": [
+        {
+          "id": "in",
+          "type": "set",
+          "when": {
+            "prop": {
+              "currency": {
+                "in": [
+                  "USD",
+                  "AZN"
+                ]
+              }
+            }
+          },
+          "props": {
+            "in": true
+          }
+        },
+        {
+          "id": "ex0",
+          "type": "set",
+          "when": {
+            "prop": {
+              "coupon": {
+                "exists": false
+              }
+            }
+          },
+          "props": {
+            "no_coupon": true
+          }
+        },
+        {
+          "id": "ex1",
+          "type": "set",
+          "when": {
+            "prop": {
+              "sku": {
+                "exists": true
+              }
+            }
+          },
+          "props": {
+            "has_sku": true
+          }
+        },
+        {
+          "id": "gt",
+          "type": "set",
+          "when": {
+            "prop": {
+              "value": {
+                "gt": 150
+              }
+            }
+          },
+          "props": {
+            "gt": true
+          }
+        },
+        {
+          "id": "lte",
+          "type": "set",
+          "when": {
+            "prop": {
+              "value": {
+                "lte": 150
+              }
+            }
+          },
+          "props": {
+            "lte": true
+          }
+        },
+        {
+          "id": "str",
+          "type": "set",
+          "when": {
+            "prop": {
+              "sku": {
+                "gt": 0
+              }
+            }
+          },
+          "props": {
+            "string_compared": true
+          }
+        },
+        {
+          "id": "pre",
+          "type": "set",
+          "when": {
+            "prop": {
+              "sku": {
+                "prefix": "A-"
+              }
+            }
+          },
+          "props": {
+            "prefix": true
+          }
+        },
+        {
+          "id": "pre2",
+          "type": "set",
+          "when": {
+            "prop": {
+              "value": {
+                "prefix": "1"
+              }
+            }
+          },
+          "props": {
+            "prefix_on_number": true
+          }
+        }
+      ],
+      "event": {
+        "name": "Purchase",
+        "props": {
+          "value": 150,
+          "currency": "AZN",
+          "sku": "A-1"
+        },
+        "origin": "code"
+      },
+      "expected": [
+        {
+          "name": "Purchase",
+          "props": {
+            "value": 150,
+            "currency": "AZN",
+            "sku": "A-1",
+            "in": true,
+            "no_coupon": true,
+            "has_sku": true,
+            "lte": true,
+            "prefix": true
+          }
+        }
+      ]
+    },
+    {
+      "name": "all members of when must hold",
+      "rules": [
+        {
+          "id": "a",
+          "type": "set",
+          "when": {
+            "event": "Purchase",
+            "prop": {
+              "currency": {
+                "eq": "USD"
+              }
+            }
+          },
+          "props": {
+            "both": true
+          }
+        }
+      ],
+      "event": {
+        "name": "Purchase",
+        "props": {
+          "value": 150,
+          "currency": "AZN",
+          "sku": "A-1"
+        },
+        "origin": "code"
+      },
+      "expected": [
+        {
+          "name": "Purchase",
+          "props": {
+            "value": 150,
+            "currency": "AZN",
+            "sku": "A-1"
+          }
+        }
+      ]
+    },
+    {
+      "name": "platform: single value and list",
+      "platform": "android",
+      "rules": [
+        {
+          "id": "i",
+          "type": "set",
+          "when": {
+            "platform": "ios"
+          },
+          "props": {
+            "ios": true
+          }
+        },
+        {
+          "id": "m",
+          "type": "set",
+          "when": {
+            "platform": [
+              "android",
+              "ios"
+            ]
+          },
+          "props": {
+            "mobile": true
+          }
+        }
+      ],
+      "event": {
+        "name": "Lead"
+      },
+      "expected": [
+        {
+          "name": "Lead",
+          "props": {
+            "mobile": true
+          }
+        }
+      ]
+    },
+    {
+      "name": "origin: auto events can be targeted",
+      "rules": [
+        {
+          "id": "a",
+          "type": "set",
+          "when": {
+            "origin": "auto"
+          },
+          "props": {
+            "automatic": true
+          }
+        },
+        {
+          "id": "c",
+          "type": "set",
+          "when": {
+            "origin": "code"
+          },
+          "props": {
+            "manual": true
+          }
+        }
+      ],
+      "event": {
+        "name": "AppOpen",
+        "origin": "auto"
+      },
+      "expected": [
+        {
+          "name": "AppOpen",
+          "props": {
+            "automatic": true
+          },
+          "origin": "auto"
+        }
+      ]
+    },
+    {
+      "name": "min_sdk: newer than the SDK is skipped, equal applies",
+      "rules": [
+        {
+          "id": "new",
+          "type": "set",
+          "min_sdk": "1.3.0",
+          "props": {
+            "future": true
+          }
+        },
+        {
+          "id": "now",
+          "type": "set",
+          "min_sdk": "1.2.0",
+          "props": {
+            "current": true
+          }
+        },
+        {
+          "id": "old",
+          "type": "set",
+          "min_sdk": "1.0.0",
+          "props": {
+            "past": true
+          }
+        }
+      ],
+      "event": {
+        "name": "Lead"
+      },
+      "expected": [
+        {
+          "name": "Lead",
+          "props": {
+            "current": true,
+            "past": true
+          }
+        }
+      ]
+    },
+    {
+      "name": "sample keeps the event below the fraction",
+      "anon_id": "anon-0",
+      "rules": [
+        {
+          "id": "half",
+          "type": "sample",
+          "rate": 0.5
+        }
+      ],
+      "event": {
+        "name": "Lead"
+      },
+      "expected": [
+        {
+          "name": "Lead"
+        }
+      ]
+    },
+    {
+      "name": "sample drops the event at or above the fraction",
+      "anon_id": "anon-3",
+      "rules": [
+        {
+          "id": "half",
+          "type": "sample",
+          "rate": 0.5
+        },
+        {
+          "id": "after",
+          "type": "set",
+          "props": {
+            "reached": true
+          }
+        }
+      ],
+      "event": {
+        "name": "Lead"
+      },
+      "expected": []
+    },
+    {
+      "name": "sample rate 1 keeps, rate 0 drops",
+      "anon_id": "anon-3",
+      "rules": [
+        {
+          "id": "all",
+          "type": "sample",
+          "rate": 1
+        }
+      ],
+      "event": {
+        "name": "Lead"
+      },
+      "expected": [
+        {
+          "name": "Lead"
+        }
+      ]
+    },
+    {
+      "name": "sample rate 0 drops everything",
+      "anon_id": "anon-0",
+      "rules": [
+        {
+          "id": "none",
+          "type": "sample",
+          "rate": 0
+        }
+      ],
+      "event": {
+        "name": "Lead"
+      },
+      "expected": []
+    },
+    {
+      "name": "invalid rules are skipped entirely, valid ones still run",
+      "rules": [
+        {
+          "id": "unknown-type",
+          "type": "uppercase",
+          "when": {
+            "event": "Lead"
+          }
+        },
+        {
+          "id": "unknown-when",
+          "type": "drop",
+          "when": {
+            "event": "Lead",
+            "weekday": "mon"
+          }
+        },
+        {
+          "id": "unknown-op",
+          "type": "drop",
+          "when": {
+            "prop": {
+              "a": {
+                "matches": "x"
+              }
+            }
+          }
+        },
+        {
+          "id": "two-ops",
+          "type": "drop",
+          "when": {
+            "prop": {
+              "a": {
+                "eq": 1,
+                "gt": 0
+              }
+            }
+          }
+        },
+        {
+          "id": "rename-without-to",
+          "type": "rename"
+        },
+        {
+          "id": "bad-name",
+          "type": "rename",
+          "to": "1bad"
+        },
+        {
+          "id": "bad-constant",
+          "type": "set",
+          "props": {
+            "nested": {
+              "a": 1
+            }
+          }
+        },
+        {
+          "id": "empty-set",
+          "type": "set",
+          "props": {}
+        },
+        {
+          "id": "bad-rate",
+          "type": "sample",
+          "rate": 1.5
+        },
+        {
+          "id": "bad id!",
+          "type": "drop"
+        },
+        {
+          "type": "drop"
+        },
+        {
+          "id": "bad-min",
+          "type": "drop",
+          "min_sdk": "1.2"
+        },
+        {
+          "id": "bad-keep",
+          "type": "set",
+          "props": {
+            "a": 1
+          },
+          "keep": "yes"
+        },
+        {
+          "id": "bad-platform",
+          "type": "drop",
+          "when": {
+            "platform": "windows"
+          }
+        },
+        {
+          "id": "bad-origin",
+          "type": "drop",
+          "when": {
+            "origin": "rule"
+          }
+        },
+        {
+          "id": "too-many",
+          "type": "set",
+          "props": {
+            "k0": 0,
+            "k1": 1,
+            "k2": 2,
+            "k3": 3,
+            "k4": 4,
+            "k5": 5,
+            "k6": 6,
+            "k7": 7,
+            "k8": 8,
+            "k9": 9,
+            "k10": 10,
+            "k11": 11,
+            "k12": 12,
+            "k13": 13,
+            "k14": 14,
+            "k15": 15,
+            "k16": 16,
+            "k17": 17,
+            "k18": 18,
+            "k19": 19,
+            "k20": 20
+          }
+        },
+        {
+          "id": "long-constant",
+          "type": "set",
+          "props": {
+            "s": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+          }
+        },
+        {
+          "id": "ok",
+          "type": "set",
+          "props": {
+            "survived": true
+          }
+        }
+      ],
+      "event": {
+        "name": "Lead"
+      },
+      "expected": [
+        {
+          "name": "Lead",
+          "props": {
+            "survived": true
+          }
+        }
+      ]
+    },
+    {
+      "name": "a null parameter counts as missing: exists false holds, eq/prefix do not, keep does not protect it, move of it is a no-op, unset removes it",
+      "rules": [
+        {
+          "id": "ex",
+          "type": "set",
+          "when": {
+            "prop": {
+              "coupon": {
+                "exists": false
+              }
+            }
+          },
+          "props": {
+            "no_coupon": true
+          }
+        },
+        {
+          "id": "eq",
+          "type": "set",
+          "when": {
+            "prop": {
+              "coupon": {
+                "eq": "X"
+              }
+            }
+          },
+          "props": {
+            "eq_null": true
+          }
+        },
+        {
+          "id": "pre",
+          "type": "set",
+          "when": {
+            "prop": {
+              "note": {
+                "prefix": ""
+              }
+            }
+          },
+          "props": {
+            "prefix_null": true
+          }
+        },
+        {
+          "id": "keep",
+          "type": "set",
+          "keep": true,
+          "props": {
+            "coupon": "FILLED"
+          }
+        },
+        {
+          "id": "mv",
+          "type": "move",
+          "from": "note",
+          "to": "moved"
+        },
+        {
+          "id": "rm",
+          "type": "unset",
+          "props": [
+            "note"
+          ]
+        }
+      ],
+      "event": {
+        "name": "Purchase",
+        "props": {
+          "value": 10,
+          "coupon": null,
+          "note": null
+        }
+      },
+      "expected": [
+        {
+          "name": "Purchase",
+          "props": {
+            "value": 10,
+            "coupon": "FILLED",
+            "no_coupon": true
+          }
+        }
+      ]
+    },
+    {
+      "name": "a duplicate id keeps the first rule",
+      "rules": [
+        {
+          "id": "x",
+          "type": "set",
+          "props": {
+            "first": true
+          }
+        },
+        {
+          "id": "x",
+          "type": "drop"
+        }
+      ],
+      "event": {
+        "name": "Lead"
+      },
+      "expected": [
+        {
+          "name": "Lead",
+          "props": {
+            "first": true
+          }
+        }
+      ]
+    },
+    {
+      "name": "a rule that does not match leaves the event as it is",
+      "rules": [
+        {
+          "id": "d",
+          "type": "drop",
+          "when": {
+            "event": "Refund"
+          }
+        },
+        {
+          "id": "e",
+          "type": "emit",
+          "when": {
+            "prop": {
+              "value": {
+                "gt": 1000
+              }
+            }
+          },
+          "name": "Whale"
+        }
+      ],
+      "event": {
+        "name": "Purchase",
+        "props": {
+          "value": 150,
+          "currency": "AZN",
+          "sku": "A-1"
+        },
+        "origin": "code"
+      },
+      "expected": [
+        {
+          "name": "Purchase",
+          "props": {
+            "value": 150,
+            "currency": "AZN",
+            "sku": "A-1"
+          }
+        }
+      ]
+    }
+  ]
+}

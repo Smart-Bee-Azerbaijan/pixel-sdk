@@ -468,7 +468,7 @@ final class CoreTests: XCTestCase {
         let core = rig.core()
         core.refreshConfig()
         XCTAssertEqual(rig.transport.configCalls, 1)
-        XCTAssertEqual(rig.transport.urls.last, "https://c.cdnsb.net/v1/\(key)/config")
+        XCTAssertEqual(rig.transport.urls.last, "https://c.cdnsb.net/v1/\(key)/config?sdk=ios&v=\(pixelSdkVersion)")
         core.refreshConfig()
         XCTAssertEqual(rig.transport.configCalls, 1, "ttl bitməyib")
 
