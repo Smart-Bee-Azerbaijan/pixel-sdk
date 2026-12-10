@@ -112,7 +112,7 @@
         "id": { "$ref": "#/$defs/ruleId" },
         "type": { "enum": ["drop", "rename", "set", "unset", "move", "sample", "emit"] },
         "when": { "$ref": "#/$defs/when" },
-        "min_sdk": { "type": "string", "pattern": "^\\d+\\.\\d+\\.\\d+$" },
+        "min_sdk": { "type": "string", "pattern": "^\\d{1,9}\\.\\d{1,9}\\.\\d{1,9}$" },
         "to": { "type": "string" },
         "props": { "oneOf": [{ "$ref": "#/$defs/constants" }, { "type": "array", "minItems": 1, "maxItems": 20, "items": { "$ref": "#/$defs/propKey" } }] },
         "keep": { "type": "boolean" },

@@ -373,6 +373,7 @@ final class Core {
             scrubQueue(withdrawn: !adsConsent)
         }
         noticeUpdate()
+        _ = dropDisabledDeferredLink()
         // Keşlənmiş sxemin sayğacları AppInstall-dan əvvəl uyğunlaşdırılır ki, o da (sxemdədirsə) sayılsın; qeydiyyat
         // ondan sonra gəlir (AppInstall özü nə isə keçiribsə artıq lazım deyil).
         conversionSchemaReceived()
@@ -562,24 +563,32 @@ final class Core {
             log("invalid event name")
             return
         }
-        // Event qaydaları (PROTOCOL.md 8.1): ad yoxlanandan sonra, `blocked_events`, seçmə və 6.1 təmizləməsindən əvvəl,
-        // tətbiqin xam parametrləri üzərində. Nəticə növbə sırası ilə: event özü (atılmayıbsa), sonra törəmə eventlər —
-        // hamısı eyni `ts` ilə. Qayda yoxdursa event olduğu kimi keçir.
-        let outcome = Rules.apply(config.rules, name: name, props: Rules.rawProps(props), origin: origin, anonId: anonId)
+        // Parametrlər əvvəlcə 6.1 ilə təmizlənir (qadağan açarlar, həssas mətnlər, ünvan dəyərləri) və qaydalar yalnız təmiz
+        // parametrləri görür: `move` gizli açarın dəyərini başqa ada daşıya, `when.prop` onu event adına sızdıra bilməz. Klik
+        // ID-ləri yalnız toplu reklama yararlı olanda qalır (bax `adState`); vəziyyət bir dəfə oxunur və nəticənin bütün
+        // eventlərinə tətbiq olunur.
+        let adsOn = adState().eligible
+        let cleaned = Util.cleanObject(props, log: log, extra: config.stripParams, ads: adsOn)
+        // Event qaydaları (PROTOCOL.md 8.1): ad yoxlanandan və parametrlər təmizlənəndən sonra, `blocked_events` və seçmədən
+        // əvvəl. Nəticə növbə sırası ilə: event özü (atılmayıbsa), sonra törəmə eventlər — hamısı eyni `ts` ilə. Qayda yoxdursa
+        // event olduğu kimi keçir.
+        let outcome = Rules.apply(config.rules, name: name, props: cleaned, origin: origin, anonId: anonId)
         let now = at ?? env.now()
         if let source = outcome.source {
-            queueTracked(source, eventId: eventId, origin: origin, at: now, system: system)
+            queueTracked(source, eventId: eventId, origin: origin, at: now, system: system, adsOn: adsOn)
         }
         for emitted in outcome.emitted {
-            queueTracked(emitted, eventId: nil, origin: Core.originRule, at: now, system: nil)
+            queueTracked(emitted, eventId: eventId, origin: Core.originRule, at: now, system: nil, adsOn: adsOn)
         }
     }
 
     /// Qaydalardan çıxmış bir eventi növbəyə qoyur (PROTOCOL.md 8.1): `blocked_events` son ada baxır, konversiya sxemi son
-    /// eventi görür, sonra açar üzrə seçmə, qurulma və parametrlərin 6.1 təmizləməsi — qaydanın yazdığı parametr tətbiqin
-    /// yazdığı kimi təmizlənir. `eventId` və `system` (`ads_token`) yalnız mənbə eventə aiddir; törəmə eventin `origin`-i
-    /// `rule`, `rule_id`-si qaydanın ID-sidir, ID-si yenidir, `seq`-i növbətidir.
-    private func queueTracked(_ produced: Rules.Produced, eventId: String?, origin: String, at: Int64, system: [String: Any]?) {
+    /// eventi görür, sonra açar üzrə seçmə, qurulma və parametrlərin təkrar 6.1 təmizləməsi — qaydanın yazdığı və ya köçürdüyü
+    /// dəyər tətbiqin yazdığı kimi süzülür (təmizləmə idempotentdir: artıq təmiz parametr dəyişmir). `system` (`ads_token`)
+    /// yalnız mənbə eventə aiddir. Törəmə eventin `origin`-i `rule`, `rule_id`-si qaydanın ID-sidir, `seq`-i növbətidir; ID-si
+    /// tətbiq yararlı `eventId` veribsə və `eventId:rule_id` 64 simvola sığırsa odur (toplu təkrar göndəriləndə server dublikatı
+    /// tanısın), yoxsa yenidir.
+    private func queueTracked(_ produced: Rules.Produced, eventId: String?, origin: String, at: Int64, system: [String: Any]?, adsOn: Bool) {
         let name = produced.name
         if config.blockedEvents.contains(name) { return }
         // Qəbul olunmuş event (ad yoxlaması, qaydalar, `blocked_events`, analitika razılığı): konversiya sxemi onu seçmədən
@@ -589,15 +598,15 @@ final class Core {
         var event = base(type: "track", origin: origin, at: at, ruleId: produced.ruleId)
         event["name"] = name
         if let eventId = eventId {
-            if Util.isValidId(eventId) {
-                event["id"] = eventId
+            if !Util.isValidId(eventId) {
+                if produced.ruleId == nil { log("invalid eventId, a generated id is used instead") }
+            } else if let ruleId = produced.ruleId {
+                let derived = eventId + ":" + ruleId
+                if Util.isValidId(derived) { event["id"] = derived }
             } else {
-                log("invalid eventId, a generated id is used instead")
+                event["id"] = eventId
             }
         }
-        // Mətn dəyəri ünvandırsa ünvan kimi təmizlənir: konfiqin `strip_params` siyahısı ilə; klik ID-ləri yalnız toplu
-        // reklama yararlı olanda (reklam razılığı və izləmə icazəsi var, bax `adState`) qalır.
-        let adsOn = adState().eligible
         var cleaned = Util.cleanObject(Rules.cleanable(produced.props), log: log, extra: config.stripParams, ads: adsOn)
         if let system = system, !system.isEmpty {
             var merged = cleaned ?? [:]
@@ -839,9 +848,11 @@ final class Core {
     /// Saxlanmış keçidi dinləyiciyə bir dəfə verir: dəyər çağırışdan əvvəl silinir, ona görə heç vaxt iki dəfə verilmir
     /// (`reset`, razılığın dəyişməsi və ya yeni proses onu geri qaytarmır). Toplu bu an reklama yararlı deyilsə (izləmə
     /// icazəsi saxlanandan sonra geri alınıb) klik ID-ləri verilməzdən əvvəl çıxır. SDK növbəsində çağırılır; əsas axına
-    /// keçidi `SmartBee` edir. `auto.deferred_link` söndürülübsə dinləyici çağırılmır (PROTOCOL.md 8.2).
+    /// keçidi `SmartBee` edir. `auto.deferred_link` söndürülübsə dinləyici çağırılmır və saxlanmış keçid silinir (PROTOCOL.md 8.2).
     private func deliverDeferredLink() {
-        guard started, config.auto("deferred_link"), let listener = linkListener, var link = store.get(Keys.installLink) else { return }
+        guard started else { return }
+        if dropDisabledDeferredLink() { return }
+        guard let listener = linkListener, var link = store.get(Keys.installLink) else { return }
         let method = store.get(Keys.installMethod) ?? ""
         store.remove(Keys.installLink)
         if !adState().eligible { link = Util.stripClickIds(link, extraStrip: config.stripParams) }
@@ -857,6 +868,14 @@ final class Core {
         guard started, !link.isEmpty, store.get(Keys.installMethod) != nil, store.get(Keys.installLink) == nil else { return }
         store.put(Keys.installLink, link)
         deliverDeferredLink()
+    }
+
+    /// `auto.deferred_link` söndürülübsə (PROTOCOL.md 8.2) saxlanmış, hələ verilməmiş keçid silinir: açar sonra yenidən
+    /// açılsa da verilmir. Başlanğıcda, hər yeni konfiqdə və verilişdən əvvəl çağırılır. Söndürülübsə true.
+    private func dropDisabledDeferredLink() -> Bool {
+        if config.auto("deferred_link") { return false }
+        if store.get(Keys.installLink) != nil { store.remove(Keys.installLink) }
+        return true
     }
 
     /// Reklam razılığı yoxdur: saxlanmış, hələ verilməmiş dərin keçid klik ID-lərsiz yenidən təmizlənir (qalanı dəyişmir,
@@ -1290,10 +1309,10 @@ final class Core {
         guard started else { return }
         send(force: force)
         // Qəbul cavabının `rev`-i tutulan konfiqdən yenidirsə konfiq göndərişdən dərhal sonra, `ttl_s`-ə baxmadan yenilənir
-        // (PROTOCOL.md 8.3; ən çox dəqiqədə bir, bax `noteRevision`).
+        // (PROTOCOL.md 8.3; ən çox dəqiqədə bir, bax `noteRevision`). Uğursuz konfiq sorğusunun fasiləsi saxlanır.
         if revRefresh {
             revRefresh = false
-            refreshConfig(force: true)
+            refreshConfig(ignoreTtl: true)
         }
     }
 
@@ -1710,8 +1729,10 @@ final class Core {
         log("the key is unknown or disabled (unknown_key): nothing is sent, the queue is kept, next check in \(Core.keyOffTtlMs / 60_000) min")
     }
 
-    /// Konfiq köhnəlibsə serverdən yeniləyir.
-    func refreshConfig(force: Bool = false) {
+    /// Konfiq köhnəlibsə serverdən yeniləyir. `force`: nə `ttl_s`-ə, nə uğursuz sorğunun fasiləsinə baxılır. `ignoreTtl`:
+    /// yalnız `ttl_s`-ə baxılmır, fasilə (`configRetryAt`) saxlanır — toplu cavabının `rev`-i ilə tətiklənən yeniləmə
+    /// (PROTOCOL.md 8.3): konfiq ünvanı işləmirsə hər cihazdan hər dəqiqə yeni sorğu gəlmir.
+    func refreshConfig(force: Bool = false, ignoreTtl: Bool = false) {
         guard started else { return }
         // Analitika açıq şəkildə rədd edilibsə şəbəkəyə çıxılmır (IP və açar serverə getmir).
         if gate.analyticsDenied || deniedByHost() { return }
@@ -1721,7 +1742,7 @@ final class Core {
             if keyOff {
                 let off = now.subtractingReportingOverflow(keyOffAt)
                 if !off.overflow, off.partialValue >= 0, off.partialValue < Core.keyOffTtlMs { return }
-            } else {
+            } else if !ignoreTtl {
                 let fetchedAt = disk.get(Keys.configAt).flatMap { Int64($0) } ?? 0
                 let age = now.subtractingReportingOverflow(fetchedAt)
                 if haveConfig, fetchedAt != 0, !age.overflow, age.partialValue >= 0, age.partialValue < config.ttlMs { return }
@@ -1737,6 +1758,7 @@ final class Core {
             if let etag = result.etag { disk.put(Keys.configEtag, etag) } else { disk.remove(Keys.configEtag) }
             disk.put(Keys.configAt, String(now))
             haveConfig = true
+            _ = dropDisabledDeferredLink()
             // Yeni sxem alındı: sayğaclar dərhal uyğunlaşdırılır (bundan sonra qəbul olunan eventlər sayılır).
             conversionSchemaReceived()
         } else if result.status == 304, haveConfig {

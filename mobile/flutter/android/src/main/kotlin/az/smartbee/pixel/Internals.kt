@@ -10,7 +10,7 @@ import java.util.Locale
 import java.util.TimeZone
 import java.util.concurrent.atomic.AtomicInteger
 
-internal const val SDK_VERSION = "1.1.0"
+internal const val SDK_VERSION = "1.2.0"
 internal const val DEFAULT_ENDPOINT = "https://c.cdnsb.net"
 
 /**
@@ -482,7 +482,8 @@ internal class RemoteConfig(
                 val flush = o.optJSONObject("flush")
                 val autoObj = o.optJSONObject("auto")
                 val auto = HashMap<String, Boolean>()
-                if (autoObj != null) for (k in autoObj.keys()) auto[k] = autoObj.optBoolean(k, true)
+                // `auto` üzvü yalnız əsl JSON boolean-dırsa oxunur (mətn `"false"`, ədəd, null ötürülür — açar susmaya görə qalır; iOS ilə eyni).
+                if (autoObj != null) for (k in autoObj.keys()) (autoObj.opt(k) as? Boolean)?.let { auto[k] = it }
                 RemoteConfig(
                     enabled = o.optBoolean("enabled", true),
                     sample = o.optDouble("sample", 1.0).let { if (it.isNaN()) 1.0 else it.coerceIn(0.0, 1.0) },
@@ -497,7 +498,7 @@ internal class RemoteConfig(
                     maxBatch = (flush?.optInt("max_batch", 50) ?: 50).coerceIn(MIN_BATCH, MAX_BATCH),
                     maxQueue = (flush?.optInt("max_queue", 1000) ?: 1000).coerceIn(MIN_QUEUE, MAX_QUEUE),
                     sdkLatest = o.opt("sdk_latest") as? String,
-                    rev = (o.opt("rev") as? Number)?.toLong() ?: 0L,
+                    rev = ((o.opt("rev") as? Number)?.toLong() ?: 0L).coerceAtLeast(0L),
                     rules = Rules.parse(o.optJSONArray("rules"), SDK_VERSION),
                 )
             } catch (e: Exception) {
@@ -728,7 +729,7 @@ internal object Util {
     private val ZERO_ID_RE = Regex("^[0-]+$")
 
     /** `MAJOR.MINOR.PATCH` versiyasının ədədləri; format başqadırsa null. */
-    private fun version(text: String?): List<Int>? {
+    fun version(text: String?): List<Int>? {
         val parts = VERSION_RE.matchEntire(text ?: return null)?.groupValues ?: return null
         return parts.drop(1).map { it.toIntOrNull() ?: return null }
     }
@@ -1287,6 +1288,12 @@ internal object Util {
         val out = clean(map, 4, log, extra, ads) as? JSONObject ?: return null
         return if (out.length() == 0) null else out
     }
+
+    /**
+     * JSONObject-in üst səviyyə üzvləri Map kimi (dəyərlər olduğu kimi: JSONObject, JSONArray, mətn, ədəd, boolean, NULL).
+     * Təmizlənmiş xüsusiyyətlərin qaydalara ([Rules.apply]) verilən və yenidən [cleanObject]-dən keçən forması.
+     */
+    fun topLevel(o: JSONObject): MutableMap<String, Any?> = LinkedHashMap<String, Any?>().also { out -> for (k in o.keys()) out[k] = o.opt(k) }
 
     /**
      * `identify`-ın göndərilən `traits`-i (veb tracker ilə eyni qayda): təmizlənmiş obyekt və `email_sha256` /

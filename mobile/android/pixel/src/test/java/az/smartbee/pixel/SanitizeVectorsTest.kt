@@ -86,6 +86,30 @@ class SanitizeVectorsTest {
         }
     }
 
+    /**
+     * Təmizləmə idempotentdir: `clean(clean(x)) == clean(x)`. Nüvə xüsusiyyətləri qaydalardan əvvəl və nəticəni yenidən
+     * təmizləyir (PROTOCOL.md 8.1); ikinci keçid birincinin nəticəsini dəyişməməlidir. İkinci giriş nüvənin verdiyi formadadır:
+     * birinci nəticənin üst səviyyə üzvləri ([Util.topLevel]).
+     */
+    @Test
+    fun cleaningPropsIsIdempotent() {
+        val cases = JSONObject(File(dir, "sanitize-props.json").readText(Charsets.UTF_8)).getJSONArray("cases")
+        val failed = ArrayList<String>()
+        var checked = 0
+        for (i in 0 until cases.length()) {
+            val case = cases.getJSONObject(i)
+            if (case.getString("kind") != "props") continue
+            checked++
+            val strip = strip(case)
+            val ads = case.optBoolean("ads", true)
+            val once = Util.cleanObject(input(case), extra = strip, ads = ads)
+            val twice = Util.cleanObject(once?.let { Util.topLevel(it) }, extra = strip, ads = ads)
+            if (!same(once ?: JSONObject.NULL, twice ?: JSONObject.NULL)) failed.add("${case.getString("name")}\n  once:  $once\n  twice: $twice")
+        }
+        assertTrue("at least 40 props cases expected, found $checked", checked >= 40)
+        assertTrue("${failed.size} props vectors are not idempotent:\n" + failed.joinToString("\n"), failed.isEmpty())
+    }
+
     @Test
     fun userIdsAreNormalisedExactlyLikeTheWebTracker() = run("identity.json", 25) { case ->
         Util.userId(case.getString("input"))

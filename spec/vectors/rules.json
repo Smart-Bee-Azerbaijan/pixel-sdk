@@ -1195,6 +1195,42 @@
           }
         },
         {
+          "id": "proto-set",
+          "type": "set",
+          "props": {
+            "__proto__": "x"
+          }
+        },
+        {
+          "id": "proto-when",
+          "type": "drop",
+          "when": {
+            "prop": {
+              "constructor": {
+                "exists": true
+              }
+            }
+          }
+        },
+        {
+          "id": "proto-unset",
+          "type": "unset",
+          "props": [
+            "prototype"
+          ]
+        },
+        {
+          "id": "proto-move",
+          "type": "move",
+          "from": "__proto__",
+          "to": "a"
+        },
+        {
+          "id": "bad-min-digits",
+          "type": "drop",
+          "min_sdk": "1.2.9999999999"
+        },
+        {
           "id": "ok",
           "type": "set",
           "props": {
@@ -1296,6 +1332,44 @@
             "value": 10,
             "coupon": "FILLED",
             "no_coupon": true
+          }
+        }
+      ]
+    },
+    {
+      "name": "move with the same source and target key leaves the parameter in place",
+      "rules": [
+        {
+          "id": "same",
+          "type": "move",
+          "from": "sku",
+          "to": "sku"
+        },
+        {
+          "id": "tag",
+          "type": "set",
+          "props": {
+            "moved": false
+          }
+        }
+      ],
+      "event": {
+        "name": "Purchase",
+        "props": {
+          "value": 150,
+          "currency": "AZN",
+          "sku": "A-1"
+        },
+        "origin": "code"
+      },
+      "expected": [
+        {
+          "name": "Purchase",
+          "props": {
+            "value": 150,
+            "currency": "AZN",
+            "sku": "A-1",
+            "moved": false
           }
         }
       ]

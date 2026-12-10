@@ -1,7 +1,7 @@
 import CryptoKit
 import Foundation
 
-let pixelSdkVersion = "1.1.0"
+let pixelSdkVersion = "1.2.0"
 let defaultEndpoint = "https://c.cdnsb.net"
 
 /// Nə tətbiq (`initialize`-in `consent` seçimi), nə istifadəçi (`setConsent`) razılıq bildirməyibsə qüvvədə olan dəyər.

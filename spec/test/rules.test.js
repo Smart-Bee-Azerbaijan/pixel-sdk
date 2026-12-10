@@ -55,5 +55,5 @@ test('config schema accepts a valid rule list and rejects malformed rules', () =
 });
 
 test('limits match the specification', () => {
-  assert.deepEqual(LIMITS, { rules: 200, names: 50, propKeys: 10, inValues: 50, constants: 20, constantChars: 256, emits: 10, ruleChars: 4096 });
+  assert.deepEqual(LIMITS, { rules: 200, names: 50, propKeys: 10, inValues: 50, constants: 20, constantChars: 256, emits: 10, ruleChars: 4096, listChars: 131072 });
 });

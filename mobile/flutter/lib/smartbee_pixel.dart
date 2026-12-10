@@ -42,7 +42,7 @@ class SmartBee {
 
   /// The version of this package; sent in batches as `sdk.wrapper_version`.
   /// Must equal the version in pubspec.yaml (checked by a test).
-  static const String version = '1.1.0';
+  static const String version = '1.2.0';
 
   /// The SDK version (the plugin and the native cores it contains are released together).
   static const String sdkVersion = version;

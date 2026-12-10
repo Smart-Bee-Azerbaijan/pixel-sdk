@@ -451,7 +451,7 @@ The mobile SDK requests the configuration with `If-None-Match` and stores it on 
 
 The `rules` list changes what the installed apps send without a new SDK release: drop an event, rename it, add or remove parameters, derive an additional event, keep an event on a fraction of the installations. The rules are part of the key's configuration (edited in the admin panel, validated by the server), reach the devices with it (8.3) and run on the device, in the SDK.
 
-They apply to every `track` event the SDK is about to queue — the events of the app's code and the automatic ones (`AppOpen`, `ScreenView`, `DeepLinkOpen`, `AppInstall`, …) — and never to `identify`. They run after the event name has been validated and before `blocked_events`, sampling and the cleaning of 6.1: `blocked_events` is decided on the final name, and every parameter a rule writes is cleaned exactly like a parameter written by the app, so a rule cannot make the SDK send what 6.1 removes. The conversion schema (11.3) sees the final events. The web tracker does not run rules yet (it is updated on the server anyway), so the list is not present in the configuration inside the web script; SDKs older than 1.2.0 ignore the list (9.1).
+They apply to every `track` event the SDK is about to queue — the events of the app's code and the automatic ones (`AppOpen`, `ScreenView`, `DeepLinkOpen`, `AppInstall`, …) — and never to `identify`. They run after the event name has been validated and after the cleaning of 6.1, before `blocked_events` and sampling: a condition sees the parameters as they will be sent (a parameter 6.1 removes is absent, a redacted value is redacted), `blocked_events` is decided on the final name, and the parameters of every resulting event are cleaned again before sending — so a rule can neither read, nor move, nor write what 6.1 removes. The conversion schema (11.3) sees the final events. The web tracker does not run rules yet (it is updated on the server anyway), so the list is not present in the configuration inside the web script; SDKs older than 1.2.0 ignore the list (9.1).
 
 ```json
 { "id": "big-order", "type": "emit", "min_sdk": "1.2.0",
@@ -461,22 +461,22 @@ They apply to every `track` event the SDK is about to queue — the events of th
 
 | Member | Required | Meaning |
 |---|---|---|
-| `id` | yes | `^[A-Za-z0-9_.:-]{1,64}$`; an integer is read as its decimal text. Unique in the list (a repeated id keeps the first rule). Written as `rule_id` into the events a rule emits. |
+| `id` | yes | `^[A-Za-z0-9_.:-]{1,64}$`; an integer (a safe integer, up to 2^53 − 1; `7.0` reads as `7`) is read as its decimal text. Unique in the list (a repeated id keeps the first rule). Written as `rule_id` into the events a rule emits. |
 | `type` | yes | `drop`, `rename`, `set`, `unset`, `move`, `sample` or `emit` (below). |
-| `when` | no | The condition (below). Absent: the rule matches every event. |
+| `when` | no | The condition (below). Absent: the rule matches every event; `null` is invalid. |
 | `min_sdk` | no | `x.y.z`: the SDK skips the rule when its own version is older, so a rule can rely on the behaviour of a newer SDK. |
 
 | `type` | Members | Effect |
 |---|---|---|
 | `drop` | — | The event is not sent. Later rules do not run for it; events emitted by earlier rules stay. |
 | `rename` | `to` (event name, 5.2) | The event gets the name `to`; later rules see the new name. |
-| `set` | `props` (object of 1–20 constants), `keep` (boolean, default `false`) | Writes the constants into `props` (creating it when the event has none). A constant is a string of at most 256 characters, a number or a boolean. With `keep: true` a parameter that exists is not overwritten. |
+| `set` | `props` (object of 1–20 constants), `keep` (boolean, default `false`) | Writes the constants into `props` (creating it when the event has none). A constant is a string of at most 256 UTF-16 code units, a number or a boolean. With `keep: true` a parameter that exists is not overwritten. |
 | `unset` | `props` (list of 1–20 keys) | Removes these parameters. |
-| `move` | `from`, `to` (keys) | Moves the value of `from` to `to` (overwriting `to`); nothing happens when `from` is absent. |
+| `move` | `from`, `to` (keys) | Moves the value of `from` to `to` (overwriting `to`); nothing happens when `from` is absent or when both name the same key. |
 | `sample` | `rate` (0–1) | Keeps the event only on a stable fraction of the installations: when `fraction(anon_id + "\|" + id) < rate`, with the FNV-1a function of the key-level `sample` (8) and `id` the rule's id as text. Otherwise the event is dropped like with `drop`. |
-| `emit` | `name` (event name), `props` (object of 0–20 constants, optional), `copy_props` (boolean, default `false`) | Queues an additional event named `name` after the matched one: with the parameters of the matched event (as they are at that point) when `copy_props` is `true`, then the constants. It has `origin: "rule"`, `rule_id`, a new `id`, the same `ts`, `session_id`, `user_id` and `screen`, and the next `seq`. Rules do not run on it (no cascades); `blocked_events`, sampling and cleaning do. At most 10 events are emitted per matched event; further `emit` rules are ignored. |
+| `emit` | `name` (event name), `props` (object of 0–20 constants, optional), `copy_props` (boolean, default `false`) | Queues an additional event named `name` after the matched one: with the parameters of the matched event (as they are at that point) when `copy_props` is `true`, then the constants. It has `origin: "rule"`, `rule_id`, its own `id` (when the app gave the matched event an id of its own, `<that id>:<rule id>` if that fits in 64 characters, so that a resent event does not duplicate its derived events; otherwise random), the same `ts`, `session_id`, `user_id` and `screen`, and the next `seq`. Rules do not run on it (no cascades); `blocked_events`, sampling and cleaning do. At most 10 events are emitted per matched event; further `emit` rules are ignored. |
 
-Parameter keys in `set`, `unset`, `move` and `when.prop` are top-level keys of `props`: `^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}$`.
+Parameter keys in `set`, `unset`, `move` and `when.prop` are top-level keys of `props`: `^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}$`, never `__proto__`, `constructor` or `prototype`.
 
 The condition `when` is an object; every member given must hold:
 
@@ -489,9 +489,9 @@ The condition `when` is an object; every member given must hold:
 
 Operators, exactly one per key: `{"eq": v}` (equal: strings and booleans exactly, numbers numerically — `1` equals `1.0`; a number never equals a string), `{"in": [v, …]}` (at most 50 values, each compared like `eq`), `{"exists": true | false}`, `{"gt" | "gte" | "lt" | "lte": n}` (the parameter is a number and compares so; a string is not converted), `{"prefix": "s"}` (the parameter is a string starting with `s`). A missing parameter (or `null`) holds only for `exists: false`.
 
-Rules run in the order of the list. The first `drop` (or a `sample` that drops) ends the processing of the event. Limits: 200 rules, each at most 4 KB of JSON.
+Rules run in the order of the list. The first `drop` (or a `sample` that drops) ends the processing of the event. Limits: the first 200 items of the list; a rule is at most 4 KB of JSON as the server serialises it (no whitespace), the whole list at most 128 KB. The SDK's own size guard is 8 KB per rule, so a rule the server accepted is never skipped on a device for its size.
 
-**Validation.** The server checks every rule against this section: the admin API rejects a bad list (`400 bad_rules`, with the path of the first problem), and when distributing it drops a rule it would not accept (8, "invalid elements are removed"), so an invalid rule never reaches a device. The SDK is tolerant in the same direction: it skips — entirely — a rule with an unknown `type`, an unknown `when` member or operator, two operators on one key, an invalid or missing member, or a `min_sdk` it does not reach; a skipped rule never applies partially. Shared vectors: [vectors/rules.json](vectors/rules.json) — every SDK must produce the same events from the same rules; the reference implementation is [rules.mjs](rules.mjs).
+**Validation.** The server checks every rule against this section: the admin API rejects a bad list (`400 bad_rules`, with the path of the first problem) — including a rule with a member this section does not define (a typo would otherwise be ignored silently) — and when distributing it drops a rule it would not accept (8, "invalid elements are removed"), so an invalid rule never reaches a device. The SDK is tolerant in the same direction: it skips — entirely — a rule with an unknown `type`, an unknown `when` member or operator, two operators on one key, an invalid or missing member, or a `min_sdk` it does not reach; a skipped rule never applies partially. Shared vectors: [vectors/rules.json](vectors/rules.json) — every SDK must produce the same events from the same rules; the reference implementation is [rules.mjs](rules.mjs).
 
 ### 8.2 Data-source switches (`auto`, SDK 1.2+)
 
@@ -501,14 +501,14 @@ Besides the automatic events, `auto` carries switches for the data the mobile SD
 |---|---|---|
 | `install_referrer` | Android | The Play install referrer (10.2) is not read; `AppInstall` carries no referrer and no referrer campaign, and the install is not attributed by it. |
 | `ads_token` | iOS | The AdServices attribution token (10.3) is not requested and not sent. |
-| `deferred_link` | both | The `install.deep_link` of the response (10.5) is ignored: nothing is stored and `onDeferredDeepLink` is never called. |
+| `deferred_link` | both | The `install.deep_link` of the response (10.5) is ignored: nothing is stored, a link stored while the switch was on is deleted, and `onDeferredDeepLink` is never called. |
 | `conversion` | iOS | The SKAdNetwork schema (11.3) is not evaluated and the SDK does not register the app by itself; an explicit `updateConversionValue` call still works. |
-| `ads_id` | both | The advertising identifier (GAID / IDFA, 7.1) is never read, whatever the consent and the ATT status — like the app option `collectAdvertisingId(false)`. |
+| `ads_id` | both | The advertising identifier (GAID / IDFA, 7.1) is never read, whatever the consent and the ATT status — exactly like the app option `collectAdvertisingId(false)`. On iOS that option also leaves the ATT status unread, so the batches are not eligible for forwarding (7.1) and carry no `ids`; on Android only the GAID is missing. |
 | `network` | both | `ctx.network` (5.4) is not collected. |
 
 ### 8.3 How fast a change reaches the devices
 
-The mobile SDK fetches the configuration at start when the cached one is older than `ttl_s`. SDK 1.2+ also reads `rev` from the successful response of `POST /v1/e` (5.6): when it is greater than the `rev` of the configuration it holds, the SDK fetches the configuration right after that flush, ignoring `ttl_s` (at most once a minute). So a change applies to an active installation within one flush interval (`flush.interval_s`, 30 s by default) and to an idle one at its next start. The request carries the SDK's platform and version (`GET /v1/{key}/config?sdk=ios&v=1.2.0`); the server ignores them today and may use them later to tailor the answer (then the `ETag` varies with them).
+The mobile SDK fetches the configuration at start when the cached one is older than `ttl_s`. SDK 1.2+ also reads `rev` from the successful response of `POST /v1/e` (5.6): when it is greater than the `rev` of the configuration it holds, the SDK fetches the configuration right after that flush, ignoring `ttl_s` but not the backoff after a failed configuration request (at most once a minute). So a change applies to an active installation within one flush interval (`flush.interval_s`, 30 s by default) plus the collector's source cache (up to a minute when it runs several replicas), and to an idle one at its next start. The request carries the SDK's platform and version (`GET /v1/{key}/config?sdk=ios&v=1.2.0`); the server ignores them today and may use them later to tailor the answer (then the `ETag` varies with them).
 
 ## 9. Compatibility rules
 

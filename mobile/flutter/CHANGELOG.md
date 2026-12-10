@@ -1,4 +1,4 @@
-## Unreleased
+## 1.2.0
 
 - Remote event rules (spec 8.1): the key's configuration can drop or rename events, write or remove parameters, derive an extra event (`origin: rule`) and sample one event; applied on the device, before the cleaning rules, by the native SDKs — no wrapper change. Data-source switches in `auto` (spec 8.2: `install_referrer`, `ads_token`, `deferred_link`, `conversion`, `ads_id`, `network`). A configuration change reaches active devices within one send interval (spec 8.3).
 - `SmartBee.onDeferredDeepLink(listener)` (spec 10.5): the deferred deep link of an install that came from a tracking link, `listener(deepLink, method)` with `method` `referrer` or `probabilistic`, at most once per install; `null` removes the listener. The native plugins take the link from the native SDK as soon as they are attached and hand it over on the first registration (`getPendingDeferredDeepLink`), later links arrive as the `onDeferredDeepLink` method call.

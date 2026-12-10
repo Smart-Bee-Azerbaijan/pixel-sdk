@@ -360,29 +360,44 @@ internal class Core(
             log("invalid event name: $name")
             return
         }
-        // Qaydalar (PROTOCOL.md 8.1) ad yoxlanandan sonra, `blocked_events`, nümunələmə və 6.1 təmizliyindən əvvəl işləyir:
-        // xam xüsusiyyətlər üzərində. Nəticə növbə sırası ilə: eventin özü (atılmayıbsa), sonra `emit` eventləri.
-        val outcome = Rules.apply(config.rules, name, sized(props), origin, anonId)
+        val adsOn = ads && !gate.adsDenied
+        // 6.1 təmizliyi qaydalardan ƏVVƏL (PROTOCOL.md 8.1): `when.prop`, `move` və `copy_props` heç vaxt xam dəyər görmür —
+        // qadağan açarın (`password`, `pin`) dəyəri başqa açara köçürülə və ya şərt vasitəsilə event adına sızdırıla bilmir.
+        // Mətn dəyəri ünvandırsa ünvan kimi təmizlənir: konfiqin `strip_params` siyahısı və reklam razılığı ilə.
+        val cleaned = Util.cleanObject(sized(props), ::log, config.stripParams, adsOn)?.let { Util.topLevel(it) }
+        // Qaydalar ad yoxlanandan sonra, `blocked_events` və nümunələmədən əvvəl işləyir. Nəticə növbə sırası ilə: eventin özü
+        // (atılmayıbsa), sonra `emit` eventləri.
+        val outcome = Rules.apply(config.rules, name, cleaned, origin, anonId)
+        val customId = eventId?.let {
+            if (Util.ID_RE.matches(it)) it else {
+                log("invalid eventId, a generated id is used instead")
+                null
+            }
+        }
         // Yaradılan eventlər mənbə ilə eyni `ts` daşıyır (sıra `seq` ilə).
         val ts = at ?: env.now()
-        outcome.source?.let { queueTracked(it.name, it.props, eventId, origin, ts, system, null) }
-        for (e in outcome.emitted) queueTracked(e.name, e.props, null, ORIGIN_RULE, ts, null, e.ruleId)
+        outcome.source?.let { queueTracked(it.name, it.props, customId, origin, ts, system, null, adsOn) }
+        for (e in outcome.emitted) queueTracked(e.name, e.props, emittedId(customId, e.ruleId), ORIGIN_RULE, ts, null, e.ruleId, adsOn)
     }
 
     /**
-     * Qaydalardan çıxmış bir `track` eventini qurur və növbəyə qoyur: `blocked_events` son ada baxır, nümunələmə, sonra
-     * xüsusiyyətlər tətbiqin xüsusiyyətləri kimi təmizlənir (qayda 6.1-in sildiyini göndərə bilmir). `eventId` və `system`
-     * yalnız mənbə eventə aiddir; `ruleId` yalnız `emit` eventinə (`origin: rule`, `rule_id`).
+     * Yaradılan eventin id-si (dedup, PROTOCOL.md 5.5): tətbiq yararlı `eventId` veribsə `eventId:ruleId` — 64 simvola sığırsa
+     * (hər iki hissə id əlifbasındadır, `:` icazəlidir), yoxsa və ya tətbiq id verməyibsə yeni UUID ([base]).
      */
-    private fun queueTracked(name: String, props: Map<String, Any?>?, eventId: String?, origin: String, at: Long, system: Map<String, String>?, ruleId: String?) {
+    private fun emittedId(customId: String?, ruleId: String): String? = customId?.let { "$it:$ruleId" }?.takeIf { Util.ID_RE.matches(it) }
+
+    /**
+     * Qaydalardan çıxmış bir `track` eventini qurur və növbəyə qoyur: `blocked_events` son ada baxır, nümunələmə, sonra
+     * xüsusiyyətlər yenidən təmizlənir (idempotent: qaydaların yazdığı sabitlər və köçürülən dəyərlər də 6.1-dən keçir — qayda
+     * 6.1-in sildiyini göndərə bilmir). `eventId` artıq yoxlanılıb; `system` yalnız mənbə eventə aiddir; `ruleId` yalnız `emit`
+     * eventinə (`origin: rule`, `rule_id`).
+     */
+    private fun queueTracked(name: String, props: Map<String, Any?>?, eventId: String?, origin: String, at: Long, system: Map<String, String>?, ruleId: String?, adsOn: Boolean) {
         if (config.blockedEvents.contains(name) || sampledOut()) return
         val event = base("track", origin, at, ruleId)
         event.put("name", name)
-        if (eventId != null) {
-            if (Util.ID_RE.matches(eventId)) event.put("id", eventId) else log("invalid eventId, a generated id is used instead")
-        }
-        // Mətn dəyəri ünvandırsa ünvan kimi təmizlənir: konfiqin `strip_params` siyahısı və reklam razılığı ilə.
-        var out = Util.cleanObject(props, ::log, config.stripParams, ads && !gate.adsDenied)
+        eventId?.let { event.put("id", it) }
+        var out = Util.cleanObject(props, ::log, config.stripParams, adsOn)
         if (!system.isNullOrEmpty()) {
             if (out == null) out = JSONObject()
             for ((key, value) in system) out.put(key, value)
@@ -764,11 +779,12 @@ internal class Core(
     fun flush(force: Boolean = false) {
         sendQueue(force)
         // Qəbul cavabının `rev`-i konfiqdən yenidirsə konfiq bu göndərişdən dərhal sonra, `ttl_s`-i gözləmədən yenilənir
-        // (PROTOCOL.md 8.3) — dəqiqədə bir dəfədən çox yox (server konfiqdən böyük `rev` qaytarmaqda davam etsə də döngə olmur).
+        // (PROTOCOL.md 8.3) — dəqiqədə bir dəfədən çox yox (server konfiqdən böyük `rev` qaytarmaqda davam etsə də döngə olmur)
+        // və uğursuz konfiq sorğularının artan fasiləsinə hörmətlə.
         if (revStale) {
             revStale = false
             revRefreshAt = env.now()
-            refreshConfig(force = true)
+            refreshConfig(ignoreTtl = true)
         }
     }
 
@@ -1422,8 +1438,12 @@ internal class Core(
      * ölsə də, `reset` çağırılsa da ikinci dəfə çatdırılmır.
      */
     private fun deliverDeepLink() {
+        // Uzaq açar `auto.deferred_link` (PROTOCOL.md 8.2) söndürülübsə gözləyən keçid silinir: açar sonra açılsa da çatdırılmır.
+        if (!config.auto("deferred_link")) {
+            if (disk.get(K_DEEP_LINK) != null) disk.remove(K_DEEP_LINK)
+            return
+        }
         val listener = deepLinkListener ?: return
-        if (!config.auto("deferred_link")) return
         val saved = disk.get(K_DEEP_LINK) ?: return
         disk.remove(K_DEEP_LINK)
         val link = try {
@@ -1461,10 +1481,14 @@ internal class Core(
         log("SmartBee Pixel $latest is available (this app uses $SDK_VERSION). Update the dependency to get fixes.")
     }
 
-    /** Konfiq köhnəlibsə serverdən yeniləyir. */
-    fun refreshConfig(force: Boolean = false) {
+    /**
+     * Konfiq köhnəlibsə serverdən yeniləyir. `force`: fasilələrə baxmadan; `ignoreTtl`: yalnız `ttl_s` nəzərə alınmır, uğursuz
+     * cəhdlərin artan fasiləsi ([configRetryAt]) qalır — toplu cavabının `rev`-i ilə tətiklənən yeniləmə (PROTOCOL.md 8.3) konfiq
+     * ünvanı yıxılanda hər dəqiqə sorğu göndərmir.
+     */
+    fun refreshConfig(force: Boolean = false, ignoreTtl: Boolean = false) {
         if (!started) return
-        fetchConfig(force)
+        fetchConfig(force, ignoreTtl)
         // Konfiq razılığı (`consent_default`) dəyişə bilər: GAID-in icazəsi də burada yoxlanır.
         refreshAdId()
     }
@@ -1479,7 +1503,7 @@ internal class Core(
         log("the key is unknown or disabled (unknown_key): nothing is sent, the queue is kept, next check in ${KEY_OFF_TTL_MS / 60_000} min")
     }
 
-    private fun fetchConfig(force: Boolean) {
+    private fun fetchConfig(force: Boolean, ignoreTtl: Boolean = false) {
         // Analitika açıq şəkildə rədd edilibsə şəbəkəyə çıxılmır (IP və açar serverə getmir).
         if (gate.analyticsDenied || deniedByHost()) return
         val now = env.now()
@@ -1487,7 +1511,7 @@ internal class Core(
             if (waiting(configRetryAt, now)) return
             if (keyOff) {
                 if (now - keyOffAt in 0 until KEY_OFF_TTL_MS) return
-            } else {
+            } else if (!ignoreTtl) {
                 val fetchedAt = disk.get(K_CONFIG_AT)?.toLongOrNull() ?: 0L
                 if (haveConfig && fetchedAt != 0L && now - fetchedAt in 0 until config.ttlMs) return
             }

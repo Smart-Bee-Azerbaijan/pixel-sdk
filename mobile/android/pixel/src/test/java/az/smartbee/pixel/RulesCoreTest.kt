@@ -155,6 +155,99 @@ class RulesCoreTest {
     }
 
     @Test
+    fun rulesNeverSeeRawValuesOfForbiddenKeys() {
+        // Təmizlik qaydalardan əvvəl: `move` qadağan açarın dəyərini başqa ada daşıya bilmir, `when.prop` onu event adına sızdıra
+        // bilmir; təmizlənmiş dəyərlər (keep → 1) isə qaydalara görünür.
+        val rig = rigWith(
+            """{"enabled":true,"rules":[
+               {"id":"m","type":"move","from":"password","to":"p"},
+               {"id":"e","type":"emit","when":{"prop":{"pin":{"eq":"1234"}}},"name":"PinIs1234"},
+               {"id":"x","type":"emit","when":{"prop":{"pin":{"exists":true}}},"name":"HasPin"},
+               {"id":"k","type":"emit","when":{"prop":{"keep":{"eq":1}}},"name":"KeepSeen"}]}""",
+        )
+        val core = rig.core()
+        core.track("Login", mapOf("password" to "hunter2", "pin" to "1234", "keep" to 1), null)
+        core.flush(force = true)
+        assertEquals(listOf("Login", "KeepSeen"), appEvents(rig).map { it.getString("name") })
+        assertEquals(setOf("keep"), named(rig, "Login").getJSONObject("props").keySet())
+        for (body in rig.transport.bodies) assertFalse(body, body.contains("hunter2") || body.contains("\"p\"") || body.contains("PinIs1234"))
+        rig.transport.posts.forEach { assertValid(it) }
+    }
+
+    @Test
+    fun emittedEventIdDerivesFromTheCustomEventId() {
+        val rig = rigWith("""{"enabled":true,"rules":[{"id":"big","type":"emit","when":{"event":"Purchase"},"name":"BigPurchase"}]}""")
+        val core = rig.core()
+        val fits = "y".repeat(60) // 60 + ":big" = 64
+        val tooLong = "x".repeat(61) // 65 > 64
+        core.track("Purchase", null, "order:A-1")
+        core.track("Purchase", null, fits)
+        core.track("Purchase", null, tooLong)
+        core.track("Purchase", null, null)
+        core.track("Purchase", null, "bad id!")
+        core.flush(force = true)
+        val events = appEvents(rig)
+        assertEquals(10, events.size)
+        assertEquals("order:A-1", events[0].getString("id"))
+        assertEquals("order:A-1:big", events[1].getString("id"))
+        assertEquals(fits, events[2].getString("id"))
+        assertEquals("$fits:big", events[3].getString("id"))
+        assertEquals(tooLong, events[4].getString("id"))
+        assertTrue(events[5].getString("id"), events[5].getString("id").startsWith("00000000-0000-4000-8000-"))
+        // Tətbiq id verməyibsə və ya yararsız veribsə hər iki event yeni UUID alır (fərqli).
+        for (i in listOf(6, 7, 8, 9)) assertTrue(events[i].getString("id").startsWith("00000000-0000-4000-8000-"))
+        assertNotEquals(events[6].getString("id"), events[7].getString("id"))
+        assertEquals(10, events.map { it.getString("id") }.toSet().size)
+        rig.transport.posts.forEach { assertValid(it) }
+    }
+
+    @Test
+    fun unparsableMinSdkSkipsTheRule() {
+        val rules = org.json.JSONArray(
+            """[{"id":"a","type":"drop","min_sdk":"1.2.0000000000"},{"id":"b","type":"drop","min_sdk":"1.2.0"},
+                {"id":"c","type":"drop","min_sdk":"01.2.0"},{"id":"d","type":"drop"},{"id":"e","type":"drop","min_sdk":"1.2"}]""",
+        )
+        assertEquals(listOf("b", "c", "d"), Rules.parse(rules, "1.2.0").map { it.id })
+        // SDK-nın öz versiyası oxunmursa `min_sdk` olan hər qayda ötürülür.
+        assertEquals(listOf("d"), Rules.parse(rules, "dev").map { it.id })
+    }
+
+    @Test
+    fun ruleSizeGuardIsEightKilobytes() {
+        fun rule(id: String, values: Int) = JSONObject().put("id", id).put("type", "drop")
+            .put("when", JSONObject().put("prop", JSONObject().put("k", JSONObject().put("in", org.json.JSONArray((0 until values).map { "v".repeat(200) + it })))))
+        val mid = rule("mid", 25)
+        val big = rule("big", 45)
+        // Serverin 4 KB həddini keçən, amma 8 KB-a sığan qayda cihazda ötürülmür (hədd serverin öz serializasiyasına görədir).
+        assertTrue(mid.toString().length.toString(), mid.toString().length in 4097..Rules.MAX_RULE_CHARS)
+        assertTrue(big.toString().length > Rules.MAX_RULE_CHARS)
+        assertEquals(listOf("mid"), Rules.parse(org.json.JSONArray().put(mid).put(big), "1.2.0").map { it.id })
+    }
+
+    @Test
+    fun prototypeKeysAreRejectedInEveryKeyPosition() {
+        for (bad in listOf("__proto__", "constructor", "prototype")) {
+            val rules = org.json.JSONArray()
+                .put(JSONObject().put("id", "s").put("type", "set").put("props", JSONObject().put(bad, 1)))
+                .put(JSONObject().put("id", "u").put("type", "unset").put("props", org.json.JSONArray().put(bad)))
+                .put(JSONObject().put("id", "m1").put("type", "move").put("from", bad).put("to", "x"))
+                .put(JSONObject().put("id", "m2").put("type", "move").put("from", "x").put("to", bad))
+                .put(JSONObject().put("id", "w").put("type", "drop").put("when", JSONObject().put("prop", JSONObject().put(bad, JSONObject().put("exists", true)))))
+                .put(JSONObject().put("id", "e").put("type", "emit").put("name", "E").put("props", JSONObject().put(bad, 1)))
+                .put(JSONObject().put("id", "ok").put("type", "set").put("props", JSONObject().put("proto", 1)))
+            assertEquals(bad, listOf("ok"), Rules.parse(rules, "1.2.0").map { it.id })
+        }
+    }
+
+    @Test
+    fun moveOntoItselfIsANoOp() {
+        val rules = Rules.parse(org.json.JSONArray("""[{"id":"m","type":"move","from":"a","to":"a"}]"""), "1.2.0")
+        assertEquals(1, rules.size)
+        val out = Rules.apply(rules, "Lead", mapOf("a" to 1, "b" to 2), Core.ORIGIN_CODE, "anon")
+        assertEquals(mapOf("a" to 1, "b" to 2), out.source!!.props)
+    }
+
+    @Test
     fun systemPropertiesStayOnTheSourceEventOnly() {
         // AppInstall-ın referrer sahələri sistem xüsusiyyətləridir: qaydaların gördüyü xüsusiyyətlərə daxil deyil, ona görə
         // `copy_props` ilə yaradılan eventə düşmür.
@@ -283,6 +376,34 @@ class RulesCoreTest {
     }
 
     @Test
+    fun deferredLinkSwitchOffRemovesAStoredLink() {
+        val rig = rigWith("""{"enabled":true,"auto":{"deferred_link":false}}""", granted)
+        rig.store.put(Core.K_DEEP_LINK, """{"url":"/promo/summer","method":"referrer"}""")
+        val core = rig.core()
+        val got = ArrayList<Pair<String, String>>()
+        core.setDeferredDeepLinkListener { url, method -> got.add(url to method) }
+        assertEquals(emptyList<Pair<String, String>>(), got)
+        assertNull("gözləyən keçid silinir", rig.store.get(Core.K_DEEP_LINK))
+        // Açar yenidən açılsa da keçid çatdırılmır.
+        rig.store.put(Core.K_CONFIG, """{"enabled":true}""")
+        rig.core().setDeferredDeepLinkListener { url, method -> got.add(url to method) }
+        assertEquals(emptyList<Pair<String, String>>(), got)
+    }
+
+    @Test
+    fun autoSwitchesMustBeRealBooleansAndRevIsNeverNegative() {
+        val c = RemoteConfig.parse("""{"enabled":true,"rev":-5,"auto":{"screens":"false","lifecycle":0,"network":false,"ads_id":null}}""")!!
+        assertEquals(0L, c.rev)
+        assertTrue("mətn \"false\" açar deyil", c.auto("screens"))
+        assertTrue(c.auto("lifecycle"))
+        assertFalse(c.auto("network"))
+        assertTrue(c.auto("ads_id"))
+        assertEquals(mapOf("network" to false), c.auto)
+        assertEquals(12L, RemoteConfig.parse("""{"rev":12.9}""")!!.rev)
+        assertEquals(0L, RemoteConfig.parse("""{"rev":"12"}""")!!.rev)
+    }
+
+    @Test
     fun adsIdSwitchOffNeverReadsTheAdvertisingId() {
         val gaid = "38400000-8cf0-11bd-b23e-10b96e40000d"
         val off = rigWith("""{"enabled":true,"auto":{"ads_id":false}}""", granted)
@@ -367,6 +488,36 @@ class RulesCoreTest {
         core.track("Lead", null, null)
         core.flush(force = true)
         assertEquals(2, rig.transport.configCalls)
+    }
+
+    @Test
+    fun revTriggeredRefreshHonoursTheFailureBackoff() {
+        val rig = revRig(cachedRev = 3, responseRev = 5, servedRev = 5)
+        rig.transport.configStatus = 500
+        val core = rig.core()
+        // Konfiq ünvanı yıxılıb: 5 ardıcıl uğursuzluq → növbəti cəhd 5 s × 2^4 × 0.8 = 64 s sonra (randomValue 0).
+        for (i in 0 until 5) core.refreshConfig(force = true)
+        assertEquals(5, rig.transport.configCalls)
+        val start = rig.env.time
+
+        // rev ilə tətiklənən yeniləmə `ttl_s`-ə baxmır, amma uğursuzluq fasiləsini gözləyir: sorğu getmir.
+        core.track("Lead", null, null)
+        core.flush(force = true)
+        assertEquals(5, rig.transport.configCalls)
+
+        // 60 s: rev fasiləsi bitib, uğursuzluq fasiləsi (64 s) hələ yox.
+        rig.env.time = start + Core.REV_REFRESH_MIN_MS + 1
+        core.track("Lead", null, null)
+        core.flush(force = true)
+        assertEquals(5, rig.transport.configCalls)
+
+        // Hər iki fasilə bitib: yeniləmə gedir və alınır.
+        rig.env.time = start + 2 * Core.REV_REFRESH_MIN_MS + 2
+        rig.transport.configStatus = 200
+        core.track("Lead", null, null)
+        core.flush(force = true)
+        assertEquals(6, rig.transport.configCalls)
+        assertEquals(5L, core.config.rev)
     }
 
     @Test

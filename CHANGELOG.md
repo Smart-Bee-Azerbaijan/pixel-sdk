@@ -2,11 +2,27 @@
 
 All notable changes to the SmartBee Pixel SDKs are recorded here. The SDKs (Android, iOS, Flutter, React Native) share one version number and follow [semantic versioning](https://semver.org/).
 
-## 1.0.0 — unreleased
+## 1.2.0 — 2026-12-10
 
-The first public release. The `v1.0.0` tag has not been published yet; until it is, the items below describe the state of the `main` branch.
+No public API is removed or changed; a drop-in update for 1.1.0. New methods: `onDeferredDeepLink` and `updateConversionValue` on every platform.
 
-Until the tag exists, the `az.smartbee:pixel:1.0.0` artifact in the Maven repository is a pre-release build: it has been rebuilt in place and may be again, so its checksum should not be pinned yet. From the tag onward a version is immutable. Nothing has been published to npm or pub.dev.
+- **Tracking links and install attribution** (spec 10). A link on the collector (`https://c.cdnsb.net/l/{slug}`) records the click and sends the visitor to the store; the server matches the first app open to the click (Android: the Play install referrer, read through the optional `com.android.installreferrer` library by reflection; iOS: IP, device and time window) and answers the `AppInstall` batch with the `install` object. iOS also sends the AdServices attribution token (`ads_token`, with advertising consent, no ATT prompt). `onDeferredDeepLink(listener)` delivers the link's deep link once per installation.
+- **SKAdNetwork** (spec 11, iOS; Android no-op). `updateConversionValue(fine, coarse, lockWindow)` forwards the value to the system; the key's configuration may carry a server-driven `skan` schema that derives the value from events on the device, registers the app and stops 35 days after the first launch. The collector receives Apple's postbacks and computes install-quality flags on the server. The first-launch time is stored only once the consent decision is known.
+- **Remote event rules** (spec 8.1). The key's configuration can drop or rename events, write or remove parameters, derive an extra event (`origin: rule`, `rule_id`) and sample one event. The SDK applies the rules on the device after the cleaning of 6.1 and cleans what they write again, so a rule can neither read nor send what the cleaning removes. Mobile SDKs only.
+- **Data-source switches** (spec 8.2) in `auto`: `install_referrer` (Android), `ads_token` (iOS), `deferred_link`, `conversion` (iOS), `ads_id`, `network` — each can be turned off remotely.
+- **Fast configuration refresh** (spec 8.3). A batch response carries the configuration revision; when it is newer than the cached one the SDK refreshes within one send interval (at most once a minute, honouring the failure backoff). The configuration request carries `?sdk=<platform>&v=<version>`.
+- Flutter / React Native: the wrappers expose the two new methods; the vendored native cores are updated.
+
+## 1.1.0 — 2026-12-09
+
+The first tagged release (`v1.1.0`). No public API changes; a drop-in update for 1.0.0.
+
+- Context (spec 5.4): `ctx.network` (type, metered, save_data, vpn, carrier, sim_country), `app.installer` / `distribution` / `debuggable` / `installed_at` / `updated_at` / `notifications`, `os.api`, `device.brand` / `emulator`. No runtime permission is requested; the Android SDK manifest declares the normal `ACCESS_NETWORK_STATE` permission (removable with `tools:node="remove"`).
+- Android: app identifiers are matched by prefix on the server when the key's list contains `com.example.*`; nothing changes in the SDK API.
+
+## 1.0.0 — pre-release build, never tagged
+
+The first public build. It was never tagged: `1.1.0` is the first release to pin. The `az.smartbee:pixel:1.0.0` artifact in the Maven repository was rebuilt in place, so its checksum must not be pinned. From `1.1.0` onward a version is immutable. Nothing has been published to npm or pub.dev.
 
 ### Public API (frozen with this release)
 

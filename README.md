@@ -18,14 +18,14 @@ The minimum versions of the two wrappers are the versions built in CI; older rel
 All SDKs share one public API and speak the same `/v1` protocol, documented in [`spec/`](spec/).
 A step-by-step integration guide (in Azerbaijani) with a platform switcher lives at **https://c.cdnsb.net/docs**, and a live playground at **https://c.cdnsb.net/demo**.
 
-> **Availability.** `1.1.0` is the first tagged release (`v1.1.0`); `1.0.0` was a pre-release build and should not be pinned.
+> **Availability.** `1.2.0` is the current release (`v1.2.0`); `1.1.0` was the first tagged release; `1.0.0` was a pre-release build and should not be pinned.
 >
 > | Platform | How to add it | Waiting for |
 > |---|---|---|
 > | Web | the snippet | — |
-> | Android | `az.smartbee:pixel:1.1.0` (or `1.+`) from the Maven repository at `https://c.cdnsb.net/maven` | — |
-> | iOS | Swift Package, `from: "1.1.0"` (see [iOS](#ios-swift-package-manager)) | — |
-> | Flutter | git dependency, `ref: v1.1.0` (see [Flutter](#flutter)) | publication on pub.dev |
+> | Android | `az.smartbee:pixel:1.2.0` (or `1.+`) from the Maven repository at `https://c.cdnsb.net/maven` | — |
+> | iOS | Swift Package, `from: "1.2.0"` (see [iOS](#ios-swift-package-manager)) | — |
+> | Flutter | git dependency, `ref: v1.2.0` (see [Flutter](#flutter)) | publication on pub.dev |
 > | React Native | a tarball built from a clone with `npm pack` (see [React Native](#react-native)) | publication on npm |
 >
 > Until the tag exists, treat the public API as final but the artifacts as pre-release: the `1.0.0` files in the Maven repository can be replaced by a newer build, so do not pin their checksum yet.
@@ -132,11 +132,11 @@ The only dependency is the Kotlin standard library (the SDK is compatible with K
 
 ### iOS (Swift Package Manager)
 
-In Xcode choose **File → Add Package Dependencies…**, enter the repository URL and select **Up to Next Major Version · 1.1.0**. Or in `Package.swift`:
+In Xcode choose **File → Add Package Dependencies…**, enter the repository URL and select **Up to Next Major Version · 1.2.0**. Or in `Package.swift`:
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/Smart-Bee-Azerbaijan/pixel-sdk.git", from: "1.1.0"),
+    .package(url: "https://github.com/Smart-Bee-Azerbaijan/pixel-sdk.git", from: "1.2.0"),
     // or pinned: .package(url: "https://github.com/Smart-Bee-Azerbaijan/pixel-sdk.git", revision: "<full commit SHA>"),
 ],
 targets: [
@@ -150,7 +150,7 @@ The package has no dependencies and ships a privacy manifest (`PrivacyInfo.xcpri
 
 ### Flutter
 
-Not on pub.dev yet. Use a git dependency pinned to the tag (`ref: v1.1.0`) or to a commit:
+Not on pub.dev yet. Use a git dependency pinned to the tag (`ref: v1.2.0`) or to a commit:
 
 ```yaml
 dependencies:
@@ -649,20 +649,20 @@ On Android you can also remove the permission in your own manifest:
 ## Remote configuration
 
 The SDKs are deliberately thin: what is collected and how it is sent is controlled per key on the server, without shipping a new app build.
-Mobile SDKs fetch the configuration from `/v1/KEY/config`, cache it on disk and refresh it when the app comes to the foreground (at most once per `ttl_s`); SDK 1.2+ also refreshes it within one send interval when a batch response reports a newer configuration version, so a change reaches active devices in about 30 seconds. The web tracker receives it inside the script on every page load.
+Mobile SDKs fetch the configuration from `/v1/KEY/config`, cache it on disk and refresh it when the app comes to the foreground (at most once per `ttl_s`); SDK 1.2+ also refreshes it within one send interval when a batch response reports a newer configuration version, so a change reaches active devices usually within 1–2 minutes (one send interval plus the server’s cache). The web tracker receives it inside the script on every page load.
 
 | Setting | Effect | Default |
 |---|---|---|
 | `enabled` | Kill switch: when `false` the SDK sends nothing and clears its queue. | `true` |
 | `sample` | Share of users that are tracked (0 to 1). A user is either fully in or fully out. | `1` |
 | `blocked_events` | Event names dropped on the device. | empty |
-| `auto` | Switches for each group of automatic events; SDK 1.2+: also for the data sources of the mobile SDK (`install_referrer`, `ads_token`, `deferred_link`, `conversion`, `ads_id`, `network`), each of which can be turned off remotely. | all on |
+| `auto` | Switches for each group of automatic events; SDK 1.2+: also for the data sources of the mobile SDK (`install_referrer` on Android, `ads_token` and `conversion` on iOS, `deferred_link`, `ads_id`, `network`), each of which can be turned off remotely. | all on |
 | `consent_default` | Starting consent when neither the app nor the user has stated one. | both on |
 | `session_timeout_s` | Session inactivity timeout. | `1800` |
 | `strip_params` | Extra URL parameters to remove. | empty |
 | `flush` | Send interval, batch size and queue size. | 30 s · 50 · 1000 |
 | `ttl_s` | How often mobile SDKs refresh the configuration. | `3600` |
-| `rules` | Event rules (SDK 1.2+): drop or rename an event, write or remove parameters, derive an extra event, sample one event — applied on the device before sending. A parameter written by a rule is cleaned like one written by the app. Format: [PROTOCOL.md 8.1](spec/PROTOCOL.md#81-event-rules-sdk-12). | empty |
+| `rules` | Event rules (SDK 1.2+): drop or rename an event, write or remove parameters, derive an extra event, sample one event — applied on the device before sending. Rules see the parameters after cleaning and what they write is cleaned again, so they can neither read nor send what the cleaning removes. Mobile SDKs only: the web tracker does not run rules. At most 200 rules of 4 KB each. Format: [PROTOCOL.md 8.1](spec/PROTOCOL.md#81-event-rules-sdk-12). | empty |
 
 The mobile SDKs clamp these values to safe bounds (for example `ttl_s` between 60 seconds and 7 days), so a faulty configuration cannot stall an app.
 
@@ -705,8 +705,8 @@ The web tracker is served from the server, so websites receive updates without a
 
 ### Staying up to date
 
-- **Exact version (recommended).** Pin `1.1.0`, commit the lock / verification files (`gradle/verification-metadata.xml`, `Package.resolved`, `pubspec.lock`, `package-lock.json`) and let Dependabot or Renovate open a pull request when a new SDK version is released.
-- **Version range.** `1.+` in Gradle, `from: "1.1.0"` in Swift Package Manager, and, once the packages are on those registries, `^1.1.0` in npm and pub pick up new 1.x releases without a change to the build file. Gradle caches a resolved dynamic version for 24 hours (`--refresh-dependencies` checks right away); Swift Package Manager stays on the version in `Package.resolved` until **File → Packages → Update to Latest Package Versions** or `swift package update`.
+- **Exact version (recommended).** Pin `1.2.0`, commit the lock / verification files (`gradle/verification-metadata.xml`, `Package.resolved`, `pubspec.lock`, `package-lock.json`) and let Dependabot or Renovate open a pull request when a new SDK version is released.
+- **Version range.** `1.+` in Gradle, `from: "1.2.0"` in Swift Package Manager, and, once the packages are on those registries, `^1.2.0` in npm and pub pick up new 1.x releases without a change to the build file. Gradle caches a resolved dynamic version for 24 hours (`--refresh-dependencies` checks right away); Swift Package Manager stays on the version in `Package.resolved` until **File → Packages → Update to Latest Package Versions** or `swift package update`.
 - **The SDK tells you.** In debug mode the mobile SDKs log a one-time notice when a newer version has been released (see [Debugging](#debugging) for where the logs appear). Behaviour does not change.
 
 ## Debugging
@@ -779,10 +779,10 @@ This repository is published from an internal source repository. Issues are welc
 | Platform | Version | Verification |
 |---|---|---|
 | Web | 1.0.0 | unit tests in the source repository; verified live in Chrome. Safari and Firefox not yet verified. The source is not published here. |
-| Android | 1.1.0 | unit tests on CI (JVM + Robolectric); the Maven publication builds on CI. Not yet verified on a physical device. |
-| iOS | 1.1.0 | unit tests on CI (macOS); builds for iOS. Not yet verified on a physical device. |
-| Flutter | 1.1.0 | Dart unit tests; an Android app using the plugin builds on CI; the iOS plugin is type-checked against stubs only. |
-| React Native | 1.1.0 | JS unit tests; the Android bridge builds on CI; the iOS bridge is type-checked against stubs only. Classic native module: no TurboModule spec yet. |
+| Android | 1.2.0 | unit tests on CI (JVM + Robolectric); the Maven publication builds on CI. Not yet verified on a physical device. |
+| iOS | 1.2.0 | unit tests on CI (macOS); builds for iOS. Not yet verified on a physical device. |
+| Flutter | 1.2.0 | Dart unit tests; an Android app using the plugin builds on CI; the iOS plugin is type-checked against stubs only. |
+| React Native | 1.2.0 | JS unit tests; the Android bridge builds on CI; the iOS bridge is type-checked against stubs only. Classic native module: no TurboModule spec yet. |
 
 `v1.1.0` is the first tagged release. Test the integration in your own app before shipping.
 

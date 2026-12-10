@@ -38,7 +38,8 @@ private final class RulesTransport: Transport {
     var status = 200
     /// Qəbul cavabının gövdəsi (`install`, `rev`; PROTOCOL.md 5.6).
     var postBody: String?
-    /// Konfiq sorğusunun cavabı (həmişə 200).
+    /// Konfiq sorğusunun cavabı: status və (200-də) gövdə.
+    var configStatus = 200
     var configBody: String?
     var configCalls = 0
 
@@ -52,7 +53,7 @@ private final class RulesTransport: Transport {
     func get(url: String, etag: String?) -> HttpResult {
         configCalls += 1
         urls.append(url)
-        return HttpResult(status: 200, body: configBody, etag: "W/\"1\"")
+        return HttpResult(status: configStatus, body: configStatus == 200 ? configBody : nil, etag: "W/\"1\"")
     }
 
     var posts: [[String: Any]] { return raw.compactMap { Util.parseObject($0) } }
@@ -193,13 +194,13 @@ final class RulesCoreTests: XCTestCase {
         XCTAssertEqual(rig.transport.names, ["SessionStart", "AppInstall", "Purchase", "BigPurchase"])
         let source = rig.transport.events[2]
         let emitted = rig.transport.events[3]
-        // `eventId` yalnız mənbə eventdə; törəmənin ID-si yenidir.
+        // Tətbiqin `eventId`-si mənbədə; törəmənin ID-si `eventId:rule_id` (təkrar göndərişdə dublikat tanınsın).
         XCTAssertEqual(source["id"] as? String, "order:1")
         XCTAssertNil(source["origin"])
         XCTAssertNil(source["rule_id"])
         XCTAssertEqual(emitted["origin"] as? String, "rule")
         XCTAssertEqual(emitted["rule_id"] as? String, "big")
-        XCTAssertNotEqual(emitted["id"] as? String, "order:1")
+        XCTAssertEqual(emitted["id"] as? String, "order:1:big")
         XCTAssertTrue(Util.isValidId(emitted["id"] as? String ?? ""))
         XCTAssertEqual(emitted["ts"] as? String, source["ts"] as? String)
         XCTAssertEqual(emitted["seq"] as? Int, (source["seq"] as? Int ?? -5) + 1)
@@ -210,6 +211,58 @@ final class RulesCoreTests: XCTestCase {
         XCTAssertEqual(props["currency"] as? String, "AZN")
         XCTAssertEqual(props["tier"] as? String, "high")
         XCTAssertNil(dict(source["props"])["tier"])
+    }
+
+    func testEmittedEventIdDerivesFromTheCustomEventIdOnlyWhenItFits() {
+        let emit: [String: Any] = ["id": "big", "type": "emit", "when": ["event": "Purchase"], "name": "BigPurchase"]
+        let rig = RulesRig(config: config(rules: [emit]))
+        let core = rig.core()
+        // Uzun `eventId`: `eventId:rule_id` 64 simvolu keçir → yeni UUID.
+        let long = String(repeating: "a", count: 62)
+        core.track("Purchase", props: nil, eventId: long)
+        // `eventId` yoxdur: yeni UUID.
+        core.track("Purchase", props: nil, eventId: nil)
+        // Yararsız `eventId`: hər ikisi yeni UUID.
+        core.track("Purchase", props: nil, eventId: "bad id!")
+        core.flush(force: true)
+        let purchases = rig.transport.named("Purchase")
+        let big = rig.transport.named("BigPurchase")
+        XCTAssertEqual(purchases.count, 3)
+        XCTAssertEqual(big.count, 3)
+        XCTAssertEqual(purchases[0]["id"] as? String, long)
+        var ids: Set<String> = []
+        for event in big {
+            let id = event["id"] as? String ?? ""
+            XCTAssertTrue(id.hasPrefix("00000000-0000-4000-8000-"), id)
+            ids.insert(id)
+        }
+        for event in purchases.dropFirst() {
+            let id = event["id"] as? String ?? ""
+            XCTAssertTrue(id.hasPrefix("00000000-0000-4000-8000-"), id)
+            ids.insert(id)
+        }
+        XCTAssertEqual(ids.count, 5, "hər UUID fərqlidir")
+        XCTAssertEqual(rig.env.logs.filter { $0.contains("invalid eventId") }.count, 1, "xəbərdarlıq yalnız mənbə üçün bir dəfə")
+    }
+
+    func testParametersAreCleanedBeforeRulesAndAgainAfter() {
+        // Qaydalar yalnız təmiz parametrləri görür: gizli açar başqa ada daşına, dəyəri event adına sızdırıla bilməz;
+        // qaydanın yazdığı sabit də ikinci təmizləmədən keçir.
+        let rules: [[String: Any]] = [
+            ["id": "mv", "type": "move", "from": "password", "to": "p"],
+            ["id": "pin", "type": "emit", "when": ["prop": ["pin": ["eq": "1234"]]], "name": "PinIs1234"],
+            ["id": "cp", "type": "emit", "when": ["event": "Lead"], "name": "Copy", "copy_props": true, "props": ["token": "t-1"]],
+        ]
+        let rig = RulesRig(config: config(rules: rules))
+        let core = rig.core()
+        core.track("Lead", props: ["password": "hunter2", "pin": "1234", "keep": 1], eventId: nil)
+        core.flush(force: true)
+        let lead = dict(rig.transport.named("Lead").first?["props"])
+        XCTAssertEqual(Array(lead.keys), ["keep"])
+        XCTAssertEqual(rig.transport.named("PinIs1234").count, 0)
+        let copy = dict(rig.transport.named("Copy").first?["props"])
+        XCTAssertEqual(Array(copy.keys), ["keep"])
+        XCTAssertFalse(rig.transport.raw.joined().contains("hunter2"))
     }
 
     func testDropQueuesNothing() {
@@ -260,9 +313,9 @@ final class RulesCoreTests: XCTestCase {
         XCTAssertFalse(rig.transport.raw.joined().contains("a@b.az"))
     }
 
-    func testRulesSeeRawPropsAndNilIsMissing() {
-        // Qaydalar tətbiqin xam parametrlərini görür (`email` hələ silinməyib, şərt ona baxa bilir); nil dəyər olmayan sayılır,
-        // amma göndərilən eventdə əvvəlki kimi JSON null olaraq qalır (qaydasız davranışla eyni).
+    func testRulesSeeCleanedPropsAndNilIsMissing() {
+        // Qaydalar təmizlənmiş parametrləri görür: `email` artıq silinib, şərt onu görmür; nil dəyər olmayan sayılır, amma
+        // göndərilən eventdə əvvəlki kimi JSON null olaraq qalır (qaydasız davranışla eyni).
         let rules: [[String: Any]] = [
             ["id": "e", "type": "set", "when": ["prop": ["email": ["exists": true]]], "props": ["marked": true]],
             ["id": "n", "type": "set", "when": ["prop": ["nothing": ["exists": false]]], "props": ["unmarked": true]],
@@ -273,7 +326,7 @@ final class RulesCoreTests: XCTestCase {
         core.track("Lead", props: props, eventId: nil)
         core.flush(force: true)
         let out = dict(rig.transport.named("Lead").first?["props"])
-        XCTAssertEqual(out["marked"] as? Bool, true)
+        XCTAssertNil(out["marked"], "qayda silinmiş açarı görmür")
         XCTAssertEqual(out["unmarked"] as? Bool, true)
         XCTAssertNil(out["email"])
         XCTAssertTrue(out["nothing"] is NSNull)
@@ -362,6 +415,21 @@ final class RulesCoreTests: XCTestCase {
         onCore.onDeferredDeepLink { link, _ in links.append(link) }
         onCore.flush(force: true)
         XCTAssertEqual(links, ["/promo/summer"])
+
+        // Açar söndürülübsə əvvəl saxlanmış (hələ verilməmiş) keçid də silinir: açar sonra yenidən açılsa da verilmir.
+        let stale = RulesRig(config: config(extra: ["auto": ["deferred_link": false]]))
+        stale.store.map[Core.Keys.installMethod] = "referrer"
+        stale.store.map[Core.Keys.installLink] = "/old"
+        let staleCore = stale.core()
+        XCTAssertNil(stale.store.map[Core.Keys.installLink])
+        var late = 0
+        staleCore.onDeferredDeepLink { _, _ in late += 1 }
+        XCTAssertEqual(late, 0)
+        stale.transport.configBody = config()
+        staleCore.refreshConfig()
+        XCTAssertTrue(staleCore.config.auto("deferred_link"))
+        XCTAssertEqual(late, 0)
+        XCTAssertNil(stale.store.map[Core.Keys.installLink])
     }
 
     func testConversionSwitchOffStopsSchemaAndRegistrationButNotTheMethod() {
@@ -464,6 +532,33 @@ final class RulesCoreTests: XCTestCase {
         core.track("Lead", props: nil, eventId: nil)
         core.flush(force: true)
         XCTAssertEqual(rig.transport.configCalls, 3)
+    }
+
+    func testRevisionRefreshIgnoresTtlButHonoursTheConfigFailureBackoff() {
+        let rig = RulesRig(config: config(extra: ["rev": 3]))
+        rig.transport.postBody = "{\"ok\":true,\"accepted\":1,\"rejected\":0,\"duplicates\":0,\"rev\":5}"
+        rig.transport.configStatus = 500
+        let core = rig.core()
+        // Adi yeniləmə uğursuz: fasilə başlayır (ilk uğursuzluqdan sonra 4 s; `random` 0).
+        core.refreshConfig()
+        XCTAssertEqual(rig.transport.configCalls, 1)
+        // Fasilə bitməmiş `rev` ilə tətiklənən yeniləmə sorğu göndərmir (konfiq ünvanı işləmirsə hər dəqiqə sorğu yoxdur).
+        rig.env.time += 1_000
+        core.track("Lead", props: nil, eventId: nil)
+        core.flush(force: true)
+        XCTAssertEqual(rig.transport.configCalls, 1)
+        // Fasilə də, dəqiqəlik hədd də bitdi: sorğu gedir (yenə uğursuz).
+        rig.env.time += 60_000
+        core.track("Lead", props: nil, eventId: nil)
+        core.flush(force: true)
+        XCTAssertEqual(rig.transport.configCalls, 2)
+        // Server düzəldi və fasilə (ikinci uğursuzluqdan sonra 8 s) bitib: sorğu `ttl_s`-ə baxmadan gedir.
+        rig.transport.configStatus = 200
+        rig.env.time += 60_000
+        core.track("Lead", props: nil, eventId: nil)
+        core.flush(force: true)
+        XCTAssertEqual(rig.transport.configCalls, 3)
+        XCTAssertEqual(core.config.rev, 3, "keşdəki konfiq (rev 3) yenidən alındı")
     }
 
     func testRevisionNotNewerOrAbsentDoesNotRefresh() {

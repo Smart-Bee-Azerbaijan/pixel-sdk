@@ -18,7 +18,13 @@
     "contact_links": true,
     "lifecycle": true,
     "screens": true,
-    "deeplinks": true
+    "deeplinks": true,
+    "install_referrer": true,
+    "ads_token": true,
+    "deferred_link": true,
+    "conversion": true,
+    "ads_id": true,
+    "network": true
   },
   "blocked_events": [],
   "strip_params": [],

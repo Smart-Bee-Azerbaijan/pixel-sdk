@@ -1,17 +1,21 @@
 // Reference implementation of the event rules of PROTOCOL.md 8.1 (SDK 1.2+).
 // It is the source of truth for vectors/rules.json: every SDK must produce the same events from the same rules.
 // No dependencies; plain ESM. `parseRules` mirrors what an SDK does when it reads the configuration (skips a rule
-// it does not fully understand), `applyRules` what it does for one event about to be queued.
+// it does not fully understand), `applyRules` what it does for one event about to be queued. The props given to
+// `applyRules` are the parameters as the SDK will send them (after the cleaning of 6.1); the SDK cleans the result again.
 
 export const RULE_TYPES = ['drop', 'rename', 'set', 'unset', 'move', 'sample', 'emit'];
 export const NAME_RE = /^[A-Za-z][A-Za-z0-9_]{0,63}$/;
 export const PROP_KEY_RE = /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}$/;
 export const RULE_ID_RE = /^[A-Za-z0-9_.:-]{1,64}$/;
-export const SEMVER_RE = /^\d+\.\d+\.\d+$/;
+export const SEMVER_RE = /^\d{1,9}\.\d{1,9}\.\d{1,9}$/;
 export const PLATFORMS = ['android', 'ios', 'web'];
 export const ORIGINS = ['code', 'auto'];
 export const OPERATORS = ['eq', 'in', 'exists', 'gt', 'gte', 'lt', 'lte', 'prefix'];
-export const LIMITS = { rules: 200, names: 50, propKeys: 10, inValues: 50, constants: 20, constantChars: 256, emits: 10, ruleChars: 4096 };
+export const LIMITS = { rules: 200, names: 50, propKeys: 10, inValues: 50, constants: 20, constantChars: 256, emits: 10, ruleChars: 4096, listChars: 131072 };
+/** Keys that are never accepted as parameter keys (prototype pollution in JavaScript consumers). */
+export const BAD_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+export const isPropKey = (key) => typeof key === 'string' && PROP_KEY_RE.test(key) && !BAD_KEYS.has(key);
 
 const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 const isNumber = (v) => typeof v === 'number' && Number.isFinite(v);
@@ -52,14 +56,14 @@ function constants(value, min) {
   const keys = Object.keys(value);
   if (keys.length < min || keys.length > LIMITS.constants) return null;
   for (const key of keys) {
-    if (!PROP_KEY_RE.test(key) || !isConstant(value[key])) return null;
+    if (!isPropKey(key) || !isConstant(value[key])) return null;
   }
   return { ...value };
 }
 
 function keyList(value) {
   if (!Array.isArray(value) || value.length < 1 || value.length > LIMITS.constants) return null;
-  if (!value.every((k) => typeof k === 'string' && PROP_KEY_RE.test(k))) return null;
+  if (!value.every(isPropKey)) return null;
   return [...value];
 }
 
@@ -87,7 +91,7 @@ function condition(when) {
       out.prop = {};
       for (const key of keys) {
         const test = value[key];
-        if (!PROP_KEY_RE.test(key) || !isObject(test)) return null;
+        if (!isPropKey(key) || !isObject(test)) return null;
         const ops = Object.keys(test);
         if (ops.length !== 1 || !OPERATORS.includes(ops[0])) return null;
         const op = ops[0];
@@ -148,8 +152,7 @@ export function parseRule(raw, sdk) {
       break;
     }
     case 'move':
-      if (typeof raw.from !== 'string' || !PROP_KEY_RE.test(raw.from)) return null;
-      if (typeof raw.to !== 'string' || !PROP_KEY_RE.test(raw.to)) return null;
+      if (!isPropKey(raw.from) || !isPropKey(raw.to)) return null;
       rule.from = raw.from;
       rule.to = raw.to;
       break;
@@ -268,7 +271,8 @@ export function applyRules(rules, event, ctx) {
         if (props) for (const key of rule.props) delete props[key];
         break;
       case 'move':
-        if (has(props, rule.from)) {
+        // Same key: nothing to move (the value stays).
+        if (rule.from !== rule.to && has(props, rule.from)) {
           props[rule.to] = props[rule.from];
           delete props[rule.from];
         }

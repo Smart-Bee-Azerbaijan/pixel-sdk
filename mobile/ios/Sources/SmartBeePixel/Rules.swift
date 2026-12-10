@@ -62,9 +62,14 @@ enum Rules {
     static let maxConstants = 20
     static let maxConstantChars = 256
     static let maxEmits = 10
-    static let maxRuleChars = 4096
+    /// Cihazdakı qayda həddi (UTF-16 vahidi, `Util.jsonString` ilə). Əsl 4 KB həddini server öz yazılışı ilə tətbiq edir;
+    /// buradakı qoruyucu ondan genişdir ki, `JSONSerialization`-ın `\/` kimi fərqli yazılışı serverin qəbul etdiyi qaydanı
+    /// ötürməsin.
+    static let maxRuleChars = 8192
     static let platforms: Set<String> = ["android", "ios", "web"]
     static let origins: Set<String> = ["code", "auto"]
+    /// JavaScript tərəfində prototipi dəyişə bilən açarlar: parametr açarı kimi qəbul edilmir (qayda ötürülür).
+    static let forbiddenPropKeys: Set<String> = ["__proto__", "constructor", "prototype"]
     /// JS-in `Number.isSafeInteger` həddi (2^53 − 1): tam ədəd ID yalnız bu həddə qədər oxunur.
     static let maxSafeInteger = 9_007_199_254_740_991.0
 
@@ -100,14 +105,15 @@ enum Rules {
     }
 
     /// Bir xam qayda → normallaşdırılmış qayda; SDK onu ötməlidirsə nil («Validation»): tanınmayan `type`, tanınmayan `when`
-    /// üzvü və ya operator, bir açarda iki operator, yararsız və ya çatışmayan üzv, çatılmayan `min_sdk`, 4 KB-dan böyük JSON.
-    /// Ötürülən qayda heç vaxt qismən tətbiq olunmur.
+    /// üzvü və ya operator, bir açarda iki operator, yararsız və ya çatışmayan üzv, çatılmayan `min_sdk`, `maxRuleChars`-dan
+    /// böyük JSON. Ötürülən qayda heç vaxt qismən tətbiq olunmur.
     static func parseRule(_ item: Any, sdkVersion: String) -> Rule? {
         guard let raw = item as? [String: Any] else { return nil }
         guard let json = Util.jsonString(raw), json.utf16.count <= maxRuleChars else { return nil }
         guard let id = ruleId(raw["id"]) else { return nil }
         guard let typeName = raw["type"] as? String, let type = Rule.Kind(rawValue: typeName) else { return nil }
         if let given = raw["min_sdk"] {
+            // `^\d{1,9}\.\d{1,9}\.\d{1,9}$` (`Util.semver` hissəni 9 rəqəmlə məhdudlaşdırır).
             guard let minSdk = given as? String, Util.semver(minSdk) != nil else { return nil }
             // SDK-nın öz versiyası köhnədirsə qayda ötürülür (hissələr ədəd kimi müqayisə olunur).
             if Util.isNewer(minSdk, than: sdkVersion) { return nil }
@@ -166,8 +172,10 @@ enum Rules {
         return number
     }
 
-    /// `^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}$` — `set`, `unset`, `move` və `when.prop` açarları (`props`-un üst səviyyəsi).
+    /// `^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}$` və `forbiddenPropKeys`-dən deyil — `set`, `unset`, `move`, `emit.props` və
+    /// `when.prop` açarları (`props`-un üst səviyyəsi).
     static func isPropKey(_ key: String) -> Bool {
+        if forbiddenPropKeys.contains(key) { return false }
         let bytes = Array(key.utf8)
         guard let first = bytes.first, bytes.count <= 64 else { return false }
         if !(isAlnum(first) || first == 95) { return false }
@@ -293,30 +301,16 @@ enum Rules {
 
     // MARK: - Tətbiq (event)
 
-    /// Tətbiqin verdiyi parametrlər mühərrik üçün: nil dəyər JSON `null` kimi saxlanır (6.1 təmizləməsi onu olduğu kimi
-    /// göndərir), mühərrik isə onu olmayan parametr sayır. Verilməyibsə nil.
-    static func rawProps(_ props: [String: Any?]?) -> [String: Any]? {
-        guard let props = props else { return nil }
-        var out: [String: Any] = [:]
-        for (key, value) in props {
-            if let value = value {
-                out[key] = value
-            } else {
-                out[key] = NSNull()
-            }
-        }
-        return out
-    }
-
-    /// Mühərrikin nəticəsi `Util.cleanObject` girişi kimi.
+    /// Mühərrikin nəticəsi (və ya `Util.cleanObject`-in çıxışı) yenidən `Util.cleanObject` girişi kimi.
     static func cleanable(_ props: [String: Any]?) -> [String: Any?]? {
         guard let props = props else { return nil }
         let promoted: [String: Any?] = props
         return promoted
     }
 
-    /// Növbəyə düşməyə hazırlanan bir `track` eventi üzərində qaydaları sıra ilə işlədir. `props`: 6.1 təmizləməsindən
-    /// əvvəlki parametrlər (yalnız üst səviyyə baxılır); `origin`: `code` və ya `auto`; `anonId`: `sample` üçün.
+    /// Növbəyə düşməyə hazırlanan bir `track` eventi üzərində qaydaları sıra ilə işlədir. `props`: 6.1 ilə artıq təmizlənmiş
+    /// parametrlər (yalnız üst səviyyə baxılır; JSON `null` dəyər olmayan parametr sayılır) — nüvə nəticəni yenidən təmizləyir,
+    /// qaydanın yazdığı dəyər tətbiqin yazdığı kimi süzülür; `origin`: `code` və ya `auto`; `anonId`: `sample` üçün.
     /// Nəticə növbə sırası ilə: event özü (atılmayıbsa), sonra törəmə eventlər (ən çox `maxEmits`). Törəmə eventlər
     /// qaydalardan keçmir (kaskad yoxdur); ilk `drop` (və ya atan `sample`) emalı bitirir, əvvəlki törəmələr qalır.
     static func apply(_ rules: [Rule], name: String, props: [String: Any]?, origin: String, anonId: String, platform: String = "ios") -> Outcome {
@@ -344,7 +338,8 @@ enum Rules {
                     props = next
                 }
             case .move:
-                if var next = props, let from = rule.from, let to = rule.to, present(next, from) {
+                // Eyni açara daşıma heç nə etmir (açar silinmir).
+                if var next = props, let from = rule.from, let to = rule.to, from != to, present(next, from) {
                     next[to] = next[from]
                     next[from] = nil
                     props = next

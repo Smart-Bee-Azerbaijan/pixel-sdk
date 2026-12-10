@@ -8,8 +8,9 @@ import org.json.JSONObject
 //
 // Mühərrik təmizdir (nüvədən asılı deyil): konfiqdən oxunan `rules` siyahısı [Rules.parse] ilə normallaşdırılır, hər
 // növbəyə qoyulacaq `track` eventi [Rules.apply] ilə keçirilir. Semantika spec/rules.mjs ilə eynidir; ortaq vektorlar
-// (spec/vectors/rules.json) RulesVectorsTest-də yoxlanır. Xüsusiyyətlər bu mərhələdə tətbiqin xam dəyərləridir
-// (6.1 təmizliyindən əvvəl), yalnız üst səviyyə açarlara baxılır; `null` dəyər yox sayılır.
+// (spec/vectors/rules.json) RulesVectorsTest-də yoxlanır. Nüvə xüsusiyyətləri qaydalardan ƏVVƏL 6.1 ilə təmizləyir (qayda heç
+// vaxt xam dəyər görmür) və nəticəni yenidən təmizləyir (sabitlər və köçürülən dəyərlər də keçir); mühərrik yalnız üst səviyyə
+// açarlara baxır, `null` dəyər yox sayılır.
 
 /** `when.prop`-un bir açar üçün operatoru və arqumenti. */
 internal class PropTest(val op: String, val arg: Any)
@@ -61,7 +62,12 @@ internal object Rules {
     const val MAX_CONSTANTS = 20
     const val MAX_CONSTANT_CHARS = 256
     const val MAX_EMITS = 10
-    const val MAX_RULE_CHARS = 4096
+
+    /**
+     * Cihazdakı qoruyucu hədd (simvol, `JSONObject.toString()`): serverin əsl 4 KB həddi onun öz serializasiyasına görədir;
+     * SDK-nın yoxlaması yalnız qoruyucudur və serverin qəbul etdiyi qaydanı ötürməməlidir, ona görə ikiqatdır.
+     */
+    const val MAX_RULE_CHARS = 8192
 
     private val TYPES = setOf(TYPE_DROP, TYPE_RENAME, TYPE_SET, TYPE_UNSET, TYPE_MOVE, TYPE_SAMPLE, TYPE_EMIT)
     private val PLATFORMS = setOf("android", "ios", "web")
@@ -70,7 +76,10 @@ internal object Rules {
     private val COMPARISONS = setOf("gt", "gte", "lt", "lte")
     private val PROP_KEY_RE = Regex("^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}$")
     private val RULE_ID_RE = Regex("^[A-Za-z0-9_.:-]{1,64}$")
-    private val SEMVER_RE = Regex("^\\d+\\.\\d+\\.\\d+$")
+    private val SEMVER_RE = Regex("^\\d{1,9}\\.\\d{1,9}\\.\\d{1,9}$")
+
+    /** JavaScript tərəfində prototipə toxunan açarlar: `set` / `unset` / `move` / `when.prop` açarı ola bilməz (qayda ötürülür). */
+    private val BAD_KEYS = setOf("__proto__", "constructor", "prototype")
 
     /** JSON ədədinin itkisiz saxladığı ən böyük tam ədəd (2^53): `id` tam ədəd kimi verilibsə bu hədd daxilində olmalıdır. */
     private const val MAX_SAFE_INTEGER = 9_007_199_254_740_991.0
@@ -89,7 +98,8 @@ internal object Rules {
     /**
      * Konfiqin `rules` siyahısı → SDK-nın saxladığı qaydalar: anlaşılanlar, sıra ilə, ən çoxu [MAX_RULES]; təkrar id-nin
      * birincisi qalır. Tam anlaşılmayan qayda (naməlum `type`, naməlum `when` üzvü və ya operator, bir açarda iki
-     * operator, yararsız və ya çatışmayan üzv, `sdkVersion`-dan yeni `min_sdk`, 4 KB-dan uzun JSON) bütünlüklə ötürülür.
+     * operator, yararsız və ya çatışmayan üzv, `sdkVersion`-dan yeni və ya oxunmayan `min_sdk`, [MAX_RULE_CHARS]-dən uzun JSON)
+     * bütünlüklə ötürülür.
      */
     fun parse(array: JSONArray?, sdkVersion: String): List<Rule> {
         if (array == null) return emptyList()
@@ -110,9 +120,12 @@ internal object Rules {
         val type = raw.opt("type") as? String ?: return null
         if (type !in TYPES) return null
         if (raw.has("min_sdk")) {
+            // Yalnız oxuna bilən `x.y.z` (hər hissə 1–9 rəqəm); oxunmayan dəyər (SDK-nın öz versiyası da) qaydanı tətbiq etmir, ötürür.
             val min = raw.opt("min_sdk") as? String ?: return null
             if (!SEMVER_RE.matches(min)) return null
-            if (Util.newerVersion(min, sdkVersion)) return null
+            val need = Util.version(min) ?: return null
+            val have = Util.version(sdkVersion) ?: return null
+            if (olderThan(have, need)) return null
         }
         val c = if (raw.has("when")) condition(raw.opt("when")) ?: return null else Condition(null, null, null, null)
         fun rule(
@@ -189,7 +202,7 @@ internal object Rules {
         if (o.length() == 0 || o.length() > MAX_PROP_KEYS) return null
         val out = LinkedHashMap<String, PropTest>()
         for (key in o.keys()) {
-            if (!PROP_KEY_RE.matches(key)) return null
+            if (!validKey(key)) return null
             val test = o.opt(key) as? JSONObject ?: return null
             if (test.length() != 1) return null
             val op = test.keys().next()
@@ -221,7 +234,16 @@ internal object Rules {
     /** Event adı (PROTOCOL.md 5.2) və ya null. */
     private fun eventName(value: Any?): String? = (value as? String)?.takeIf { Util.NAME_RE.matches(it) }
 
-    private fun propKey(value: Any?): String? = (value as? String)?.takeIf { PROP_KEY_RE.matches(it) }
+    private fun propKey(value: Any?): String? = (value as? String)?.takeIf { validKey(it) }
+
+    /** Xüsusiyyət açarı (PROTOCOL.md 8.1 nümunəsi) və prototip açarı deyil. */
+    private fun validKey(key: String): Boolean = PROP_KEY_RE.matches(key) && key !in BAD_KEYS
+
+    /** `a` versiyası `b`-dən köhnədir (hər ikisi [Util.version] ilə oxunmuş üç ədəd). */
+    private fun olderThan(a: List<Int>, b: List<Int>): Boolean {
+        for (i in 0 until 3) if (a[i] != b[i]) return a[i] < b[i]
+        return false
+    }
 
     /** Tək dəyər və ya siyahı → siyahı. */
     private fun list(value: Any?): List<Any?> = if (value is JSONArray) (0 until value.length()).map { value.opt(it) } else listOf(value)
@@ -239,7 +261,7 @@ internal object Rules {
         if (o.length() < min || o.length() > MAX_CONSTANTS) return null
         val out = LinkedHashMap<String, Any>()
         for (key in o.keys()) {
-            if (!PROP_KEY_RE.matches(key)) return null
+            if (!validKey(key)) return null
             val v = o.opt(key)
             if (!isConstant(v)) return null
             out[key] = v!!
@@ -290,8 +312,9 @@ internal object Rules {
                     }
                 }
                 TYPE_UNSET -> bag?.let { b -> for (key in rule.unsetKeys!!) b.remove(key) }
+                // `from == to` heç nə etmir (açar silinmir).
                 TYPE_MOVE -> bag?.let { b ->
-                    if (present(b, rule.from!!)) {
+                    if (rule.from != rule.to && present(b, rule.from!!)) {
                         b[rule.to!!] = b[rule.from]
                         b.remove(rule.from)
                     }

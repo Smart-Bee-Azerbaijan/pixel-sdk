@@ -5,7 +5,7 @@ plugins {
 }
 
 group = "az.smartbee"
-version = "1.1.0"
+version = "1.2.0"
 
 // Açıq API dondurulur: hər açıq elan `public` yazılmalıdır, yoxsa yığım alınmır (təsadüfən açıq qalan sinif olmasın).
 kotlin {
